@@ -52,10 +52,13 @@ class construction_error : public std::exception {
     const char* message_;
 
 public:
-    constexpr explicit construction_error(const char* message) noexcept
+    // std::exception is not guaranteed to be a literal type in C++23.  Throw
+    // these at runtime; a failed constant-evaluated construction/at() is still
+    // diagnosed by the compiler when that branch is reached.
+    explicit construction_error(const char* message) noexcept
         : message_(message) {}
 
-    constexpr const char* what() const noexcept override { return message_; }
+    const char* what() const noexcept override { return message_; }
 };
 
 /// Thrown by at() when the requested key is absent.
@@ -63,10 +66,10 @@ class out_of_range : public std::exception {
     const char* message_;
 
 public:
-    constexpr explicit out_of_range(const char* message) noexcept
+    explicit out_of_range(const char* message) noexcept
         : message_(message) {}
 
-    constexpr const char* what() const noexcept override { return message_; }
+    const char* what() const noexcept override { return message_; }
 };
 
 namespace detail {

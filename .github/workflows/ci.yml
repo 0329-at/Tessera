@@ -49,7 +49,9 @@ jobs:
           status=$?
           cat build/ci-build.log
           if [ "$status" -ne 0 ]; then
-            grep -E 'error:|fatal error|error C[0-9]+|error LNK|FAILED:' build/ci-build.log | head -20 | while IFS= read -r line; do
+            # Include compiler notes: a failed static_assert explains the
+            # rejected evaluation on the note line after the diagnostic.
+            grep -E 'error:|fatal error|error C[0-9]+|error LNK|FAILED:|note:' build/ci-build.log | head -20 | while IFS= read -r line; do
               echo "::error::${line//%/%%}"
             done
             exit "$status"
@@ -79,7 +81,7 @@ jobs:
           & cmake --build build/ci --config Release --parallel 2 2>&1 | Tee-Object -FilePath build/ci-build.log
           $status = $LASTEXITCODE
           if ($status -ne 0) {
-            Get-Content build/ci-build.log | Select-String -Pattern 'error C[0-9]+|fatal error|error LNK|error:|FAILED:' | Select-Object -First 20 | ForEach-Object {
+            Get-Content build/ci-build.log | Select-String -Pattern 'error C[0-9]+|fatal error|error LNK|error:|FAILED:|note:' | Select-Object -First 20 | ForEach-Object {
               Write-Output ('::error::' + $_.Line.Trim().Replace('%', '%25'))
             }
             exit $status
