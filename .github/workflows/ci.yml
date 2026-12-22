@@ -1,0 +1,96 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC 14
+            cxx: g++-14
+            demo: "ON"
+          - name: Linux Clang 18
+            cxx: clang++-18
+            demo: "OFF"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compiler and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.cxx }}
+      - name: Configure
+        run: >
+          cmake -S . -B build/ci -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DTESSERA_BUILD_TESTS=ON
+          -DTESSERA_BUILD_DEMO=${{ matrix.demo }}
+      - name: Build tests
+        run: cmake --build build/ci --parallel 2
+      - name: Run tests
+        run: ctest --test-dir build/ci --output-on-failure
+      - name: Run std::print demo
+        if: matrix.demo == 'ON'
+        run: ./build/ci/tessera_demo
+
+  windows:
+    name: Windows MSVC
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build/ci
+          -DCMAKE_BUILD_TYPE=Release
+          -DTESSERA_BUILD_TESTS=ON
+          -DTESSERA_BUILD_DEMO=ON
+      - name: Build tests and demo
+        run: cmake --build build/ci --config Release --parallel 2
+      - name: Run tests
+        run: ctest --test-dir build/ci -C Release --output-on-failure
+      - name: Run std::print demo
+        run: ./build/ci/Release/tessera_demo.exe
+
+  benchmark-smoke:
+    name: Linux benchmark smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GCC and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build g++-14
+      - name: Configure benchmarks
+        run: >
+          cmake -S . -B build/bench -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++-14
+          -DTESSERA_BUILD_TESTS=OFF
+          -DTESSERA_BUILD_DEMO=OFF
+          -DTESSERA_BUILD_BENCHMARKS=ON
+          -DTESSERA_BENCHMARK_SIZES=1024
+          -DTESSERA_SCENARIO_SIZES=256
+      - name: Build one synthetic and one scenario size
+        run: cmake --build build/bench --target tessera_bench_1024 tessera_scenarios_256 --parallel 2
+      - name: Run synthetic smoke
+        run: ./build/bench/tessera_bench_1024 --benchmark_filter='^tessera/' --benchmark_min_time=0.01s --benchmark_repetitions=1
+      - name: Run scenario and prehashed-token smoke
+        run: ./build/bench/tessera_scenarios_256 --benchmark_filter='^tessera(_prehashed)?/(rest_url|uuid36)/hit$' --benchmark_min_time=0.01s --benchmark_repetitions=1

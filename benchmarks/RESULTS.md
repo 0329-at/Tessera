@@ -1,140 +1,130 @@
-# Tessera 基准测试报告
+# 基准结果与优化记录
 
-> **归档：第 6 轮合成键基准，测量早于第 7 轮哈希优化与第 8 轮布局优化。** 保留它用于回看 16 字节短键和整数路径的消融，不应作为当前头文件的最终复现表，也不能把短键排名外推到长字符串。第 7 轮原因、正确性与配对收益见 [OPTIMIZATION_ROUND7.md](OPTIMIZATION_ROUND7.md)；第 8 轮的紧凑局部 rank、自适应阈值与 AVX2 淘汰实验见 [OPTIMIZATION_ROUND8.md](OPTIMIZATION_ROUND8.md)；最新 UUID、REST URL、点分键与混合热点流量全量表见 [SCENARIO_RESULTS.md](SCENARIO_RESULTS.md)。
+这是当前结果的主入口；完整数字只保存在这里和同目录的 CSV，README 只保留结论。
 
-测试日期：2026-12-21。版本：删除 `index` / `fixed_string` / `map_config` 后、固定 16-lane 分组指纹实现，加上本轮**默认字符串等值的精确快速路径**。计时只比较查询；`N` 是表中不同键的数量。
+**环境**：Intel Core i7-4700MQ（4 核 8 线程，2.40 GHz，L3 6 MiB），Windows x64；GCC 16.2.0 MinGW-w64，`-O2 -DNDEBUG`；Google Benchmark 1.10.0；对照为 ankerl::unordered_dense 5.4.0、frozen 1.2.0、`std::unordered_map`。
 
-## 环境与工作负载
+> 这是共享负载的移动 CPU，绝对时间随频率和后台负载漂移。下面的全量表来自同一轮交替抽样；收益结论以同进程或相邻交替的旧/新配对为准，不把跨轮绝对值相减。
 
-- CPU：Intel Core i7-4700MQ，报告频率 2.394 GHz，4 核 / 8 线程；17 GB 内存；Windows x64。L1D 32 KiB ×4、L1I 32 KiB ×4、L2 256 KiB ×4、L3 6 MiB（Google Benchmark 报告值）。
-- GCC 16.2.0，MinGW-w64 x86-64；CMake Release + Ninja，`-O2 -DNDEBUG`，单线程。
-- Google Benchmark 1.10.0；ankerl::unordered_dense 5.4.0；frozen 1.2.0；标准库 `std::unordered_map`。
-- 基准源：[`benchmarks/tessera_benchmarks.cpp`](tessera_benchmarks.cpp)。每个 N 是单独目标 `tessera_bench_N`；默认 `64;256;1024;4096;16384`。
-- `uint32_t → uint32_t`：键是奇数乘法加常量的仿射序列，互不相同。`std::string_view → uint32_t`：指向静态存储的 16 字节随机大写字符串，最后 3 个字符编码索引以保证唯一。
-- 每次迭代查询 N 次；hit 查询存在的键，miss 查询保证不存在的键；顺序固定种子洗牌。`SetItemsProcessed` 按 N 乘迭代次数上报。
-- Tessera 与 frozen 使用 `constexpr` 表；unordered_dense 与 std 在运行时预留并插入。计时范围不含建表、分配或析构。
-- 每次运行先验证全部命中值和全部未命中答案；本轮十份完整日志（5 个 N × 2 轮）都打印 `all hit/miss answers validated: yes`。
+## 1. 多形态真实场景（第 8 轮最终代码）
 
-## 本轮改了什么
+同一张表的键与流量有四种真实形态，值都是 `uint32_t`：
 
-上轮热点分析把 **string16 hit 仍比 dense 慢 15–29%** 列为第一优先项。哈希部分已经是短键首尾重叠读取 + 两次 MUM，所以这轮检查指纹命中后的键比较。libstdc++ 的 `std::equal_to<>` 经 `string_view::compare` 产生三路比较结果，除 `memcmp` 外还要做范围归一化；Tessera 每个候选都要走它。
-
-在 `detail::equal_to_query` 中，只在 `Equal` 恰为 `std::equal_to<>`、Key 是 `std::string` 或 `std::string_view`、且 Query 可转换为 `std::string_view` 时走精确长度 + 字节比较：
-- `size > 16`：`memcmp` 整个键；
-- `8 ≤ size ≤ 16`：比较首、尾两个互相重叠的 64 位小端字；
-- `4 ≤ size < 8`：比较首、尾两个互相重叠的 32 位小端字；
-- `1 ≤ size < 4`：比较第 0、中间 `size/2`、最后 `size-1` 三个字节；空串只比较长度。
-
-这些区间覆盖每一个字节，不是抽样相等。哈希和布局完全未改为这个实验；自定义 `Equal`、其它 Key 或不可转换的 Query 仍调用原 `Equal`。transparent 的字面量、`const char*`、`std::string` 查询也受益于该分支。
-
-**正确性经过反例修正**：第一版 helper 没有 `size > 16` 的完整比较分支，原有长键测试因修改字节往往也改变指纹而没有触发它。新增 `FastStringEqualityCoversEveryByte` 对长度 0–95，逐个翻转每个字节并覆盖四种 string/view 组合，发现失败后补上完整 `memcmp`，再逐字节通过。它也检查 owning `std::string` 的 map 和字面量查询。
-
-还试过取消组数「向上取到 2 的幂」：N=1024 时 128 组变 80 组（实际负载约 0.5→0.8），组内存 6144→3840 B，对象 14336→12032 B；但同一 A/B 的整数 hit/miss 慢约 31%/36%，string hit/miss 慢约 7%/39%，已回退。空间换到更低探测次数在这组负载上更划算。
-
-**实验披露**：更早的一轮小样本快速 A/B 曾得到 string hit −39%、miss −20%；下面是扩展后的 40 样本配对结果，数字以它为准。string miss 的收益较小，因为大量 miss 在读到键内容前已经由指纹/空 lane 结束，不执行相等。
-
-### 优化前后直接配对（N=1024，ns / 查询）
-
-原二进制是改 helper 前的 Tessera，最终二进制是新版；交替运行 8 对、每轮 5 次重复、`--benchmark_min_time=0.15s`、随机交错，只筛 Tessera 的四种负载。每侧合并 40 个 `real_time / N` 样本取中位数。
-
-| 负载 | 优化前 | 优化后 | 用时变化 |
-|---|---:|---:|---:|
-| int hit | 4.379 | 4.348 | −0.7%（整数不走新分支，在噪声内） |
-| int miss | 3.234 | 3.315 | +2.5%（噪声内） |
-| string16 hit | 18.674 | 12.990 | **−30.4%** |
-| string16 miss | 8.695 | 7.972 | **−8.3%** |
-
-配对只衡量这一个 helper 的变化。整数不变说明后面的表布局与 SIMD 路径没有被替换；string16 hit 的下降与每次命中少做一次三段式范围比较一致。
-
-## 采样、边界与限制
-
-最终全库对照是优化后的程序重新编译采样。每个 N 跑两轮独立进程：`--benchmark_min_time=0.15s --benchmark_repetitions=5` 和 `--benchmark_min_time=0.2s --benchmark_repetitions=7`，都启用 `--benchmark_enable_random_interleaving=true`。把同一「实现 × 负载」的 12 个 per-iteration `real_time` 合并取中位数，再除以 N，单位 **ns / 查询**；是 `real_time`，不是 CPU time。
-
-这是共享、可变频的移动 CPU，存在后台活动；绝对时间和早先报告不能直接拼接。本轮两套采样整体比上一版报告快，是整机状态变化，不能归功于只影响字符串键的 helper；量化本轮收益应看上面的优化前后配对。N=16384 的工作集更大，尤其不应把小数位差异当普遍排名。没有测冷缓存、并发、NUMA、其它编译器或所有哈希分布。
-
-**frozen 在 N=16384 被省略。** 该规模超出本机 frozen 常量求值预算（提高上限后它仍失败并使编译器内存不足）；`TESSERA_BENCH_WITH_FROZEN=0` 让程序只验证/计时 Tessera、dense、std。没有用运行时构造冒充 frozen 的编译期数据。
-
-## 结果：ns / lookup（越低越好）
-
-### N = 64
-| 实现 | int hit | int miss | string16 hit | string16 miss |
-|---|---:|---:|---:|---:|
-| `tessera::map` | 4.173 | 3.128 | 9.274 | 6.187 |
-| `ankerl::unordered_dense::map` | 4.463 | 3.857 | 12.267 | 7.430 |
-| `frozen::unordered_map` | 5.585 | 4.325 | 37.265 | 25.492 |
-| `std::unordered_map` | 11.141 | 17.541 | 33.254 | 27.678 |
+- `id64`：8 字节整数标识；`uuid36`：36 字符、带连字符的 UUID 形状字符串。
+- `rest_url`：多租户 REST URL，约 57–82 字节，含路径、ID 和两个查询参数；`dotted_key`：配置项点分键，约 23–57 字节。
+- 流量：`hit` 打乱的全部键；`miss` 打乱的全部保证不存在的键；`mixed90_zipf` 约 90% 命中 + 10% 未命中，命中按 Zipf 1.1 偏斜后整体打乱。`miss` 仍须证明不存在，不能跳过验证。
+- 每个 N 做两次独立扫描（`min_time=0.15s` 与 `0.2s`，各 5 次重复、随机交错），每个单元取 10 个 `real_time / N` 样本的中位数。四张表均在计时前验证了每个 hit/miss/mixed 结果。
+- N=16384 未构建 frozen：其 constexpr 构造在该规模超过可接受的编译内存/时间；不猜测它在该规模的速度。
 
 ### N = 256
-| 实现 | int hit | int miss | string16 hit | string16 miss |
-|---|---:|---:|---:|---:|
-| `tessera::map` | 4.180 | 3.054 | 9.698 | 6.622 |
-| `ankerl::unordered_dense::map` | 4.465 | 3.733 | 12.870 | 7.689 |
-| `frozen::unordered_map` | 5.847 | 4.424 | 37.070 | 27.889 |
-| `std::unordered_map` | 12.858 | 17.966 | 36.272 | 28.854 |
 
-### N = 1024
-| 实现 | int hit | int miss | string16 hit | string16 miss |
-|---|---:|---:|---:|---:|
-| `tessera::map` | 4.247 | 3.243 | 12.640 | 7.821 |
-| `ankerl::unordered_dense::map` | 4.558 | 3.836 | 16.772 | 9.386 |
-| `frozen::unordered_map` | 5.844 | 4.486 | 42.506 | 34.347 |
-| `std::unordered_map` | 11.147 | 18.322 | 41.540 | 38.215 |
+| 数据集 | 流量 | Tessera | dense | frozen | std |
+|---|---|---:|---:|---:|---:|
+| id64 | hit | 5.68 | 4.58 | 5.68 | 16.57 |
+| id64 | miss | 3.69 | 3.72 | 4.30 | 19.56 |
+| id64 | mixed90_zipf | 5.66 | 4.18 | 5.80 | 17.87 |
+| uuid36 | hit | 29.96 | 21.15 | 91.96 | 46.40 |
+| uuid36 | miss | 10.58 | 10.40 | 61.82 | 40.13 |
+| uuid36 | mixed90_zipf | 27.19 | 20.93 | 90.44 | 47.41 |
+| rest_url | hit | 30.90 | 23.87 | 153.63 | 51.22 |
+| rest_url | miss | 13.50 | 12.93 | 103.01 | 42.39 |
+| rest_url | mixed90_zipf | 25.97 | 20.61 | 152.23 | 51.07 |
+| dotted_key | hit | 24.25 | 19.25 | 85.26 | 44.10 |
+| dotted_key | miss | 10.23 | 9.57 | 54.28 | 34.30 |
+| dotted_key | mixed90_zipf | 21.38 | 16.89 | 80.98 | 45.24 |
 
 ### N = 4096
-| 实现 | int hit | int miss | string16 hit | string16 miss |
-|---|---:|---:|---:|---:|
-| `tessera::map` | 5.316 | 3.512 | 15.215 | 8.939 |
-| `ankerl::unordered_dense::map` | 5.775 | 4.334 | 19.972 | 10.625 |
-| `frozen::unordered_map` | 8.887 | 7.755 | 50.370 | 39.601 |
-| `std::unordered_map` | 12.783 | 18.728 | 51.359 | 53.760 |
+
+| 数据集 | 流量 | Tessera | dense | frozen | std |
+|---|---|---:|---:|---:|---:|
+| id64 | hit | 5.30 | 4.86 | 7.89 | 19.79 |
+| id64 | miss | 2.94 | 3.54 | 12.83 | 25.00 |
+| id64 | mixed90_zipf | 5.07 | 4.93 | 6.85 | 29.45 |
+| uuid36 | hit | 37.84 | 27.10 | 102.82 | 67.48 |
+| uuid36 | miss | 12.65 | 11.41 | 74.80 | 61.70 |
+| uuid36 | mixed90_zipf | 32.52 | 24.24 | 93.37 | 62.73 |
+| rest_url | hit | 50.79 | 37.26 | 181.16 | 84.40 |
+| rest_url | miss | 18.64 | 18.19 | 119.81 | 75.22 |
+| rest_url | mixed90_zipf | 36.63 | 30.27 | 157.66 | 75.65 |
+| dotted_key | hit | 39.24 | 33.43 | 106.60 | 77.92 |
+| dotted_key | miss | 14.71 | 14.52 | 69.03 | 67.28 |
+| dotted_key | mixed90_zipf | 31.70 | 28.32 | 94.67 | 65.37 |
 
 ### N = 16384
-| 实现 | int hit | int miss | string16 hit | string16 miss |
-|---|---:|---:|---:|---:|
-| `tessera::map` | 7.036 | 4.028 | 25.819 | 15.145 |
-| `ankerl::unordered_dense::map` | 8.397 | 5.112 | 30.235 | 18.596 |
-| `frozen::unordered_map` | — | — | — | — |
-| `std::unordered_map` | 28.380 | 43.952 | 72.549 | 80.848 |
 
-## 怎样读这些数
+| 数据集 | 流量 | Tessera | dense | frozen | std |
+|---|---|---:|---:|---:|---:|
+| id64 | hit | 6.29 | 7.16 | — | 31.62 |
+| id64 | miss | 3.30 | 3.82 | — | 41.93 |
+| id64 | mixed90_zipf | 6.00 | 6.14 | — | 36.27 |
+| uuid36 | hit | 49.89 | 37.38 | — | 94.19 |
+| uuid36 | miss | 16.64 | 17.33 | — | 97.72 |
+| uuid36 | mixed90_zipf | 42.06 | 29.32 | — | 87.58 |
+| rest_url | hit | 67.96 | 51.00 | — | 118.17 |
+| rest_url | miss | 26.06 | 25.22 | — | 111.61 |
+| rest_url | mixed90_zipf | 49.63 | 38.13 | — | 93.60 |
+| dotted_key | hit | 51.42 | 43.60 | — | 108.36 |
+| dotted_key | miss | 19.44 | 19.71 | — | 103.00 |
+| dotted_key | mixed90_zipf | 38.65 | 33.33 | — | 83.44 |
 
-- **对 ankerl::unordered_dense**：在同一优化后程序里，Tessera 的 20 个「N × 负载」点全部更低。整数 hit 在 N≤4096 时用时少约 6.4–8.0%，N=16384 的本轮样本少 16.2%；整数 miss 少 18.2–21.2%。16 字节字符串 hit 少 14.6–24.6%，miss 少 13.9–18.6%。这些是本组数据和这台机器的结论，不是跨平台保证。
-- **对 frozen（N≤4096）**：Tessera 的 16 个对应点全部更低；例如 N=4096 为 5.316/3.512/15.215/8.939 ns，对 frozen 的 8.887/7.755/50.370/39.601 ns。它也是编译期只读表，但空间、哈希和布局取舍不同。
-- **对 std::unordered_map**：20 个点全部更低；它是可修改的节点容器，功能范围不同。std 的节点与桶堆内存没有计入其对象 sizeof。
+**读数**
 
-完整的数据里，dense 仍是成熟且强大的运行时实现；这轮只改变了默认字符串键的等值验证，不能外推到长字符串、自定义 Equal、写负载或其它硬件。
+- dense 在 36 个可比单元中的 29 个更低；Tessera 的 7 个较低点是 N=256 `id64/miss`（3.69 对 3.72）、N=4096 `id64/miss`（2.94 对 3.54）、N=16384 `id64` 的 hit/miss/mixed（6.29/3.30/6.00 对 7.16/3.82/6.14），以及 N=16384 `uuid36/miss`、`dotted_key/miss`。
+- 字符串的 **hit/mixed 仍由 dense 领先**：例如 N=16384 的 `rest_url/hit` 为 67.96 对 51.00 ns。不能把整数/未命中上的改善说成全面胜出。
+- 对四张表的有效对照：Tessera 比 `std::unordered_map` 全部 36 个点快；对 frozen 的 24 个可比点中 23 个更低，另一个 N=256 `id64/hit` 为 5.68 对 5.68 ns，处于噪声内。
+- 10 个样本的变异系数中位数在 N=256 / 4096 / 16384 分别为 5.76% / 2.98% / 3.99%。小于约 5% 的排名差不应视为稳定。
 
-## 数据量与内存
+### 对象大小
 
-以下是该基准启动时的 `sizeof`/报告值，不是 malloc 统计。Tessera 本轮无布局改动；这里 int 和 string_view 键都不拥有堆内存，`sizeof(map) = entries_ + groups_`。
+字节数；字符串表的 Key 是 `string_view`（24 B 的 pair），id64 的 pair 是 16 B。Tessera metadata 指对象减去 `entries_` 的部分。
 
-| N | Tessera 对象 int / string16 | Tessera 共用 groups_ | dense 总计 int / string16 | frozen 对象 int / string16 | std 对象 / 桶数 |
+| N | Tessera id64 / string 对象 | metadata | groups | dense 总计 id64 / string | frozen 对象 |
 |---:|---:|---:|---:|---:|---:|
-| 64 | 896 / 1920 | 384 | 1280 / 2304 | 1544 / 2568 | 56 / 67 |
-| 256 | 3584 / 7680 | 1536 | 4928 / 9024 | 6152 / 10248 | 56 / 257 |
-| 1024 | 14336 / 30720 | 6144 | 19520 / 35904 | 24584 / 40968 | 56 / 1031 |
-| 4096 | 57344 / 122880 | 24576 | 77888 / 143424 | 98312 / 163848 | 56 / 4349 |
-| 16384 | 229376 / 491520 | 98304 | 311360 / 573504 | — | 56 / 16411 |
+| 256 | 5632 / 7680 | 1536 | 32 × 48 B | 6976 / 9024 | 8200 / 10248 |
+| 4096 | 82944 / 115712 | 17408 | 512 × 34 B | 110656 / 143424 | 131080 / 163848 |
+| 16384 | 331776 / 462848 | 69632 | 2048 × 34 B | 442432 / 573504 | — |
 
-- 每组 16 个 1 字节指纹 + 16 个索引；N≤65535 时索引 uint16，48 B/组。N=64…16384 的组数为 8、32、128、512、2048；槽数是 N 的 2–4 倍，实际负载约 0.44–0.50。N>65535 时索引为 uint32，80 B/组；没测该边界的运行时性能。
-- dense「总计」= 对象 + 索引堆字节 + value vector 容量×sizeof(value_type)，为基准实测字段。frozen 为整对象 sizeof。std 只给对象大小与 bucket_count，桶数组及节点堆未计，不能与其它库的总内存排序。
-- Tessera 对象小于 dense 总计和 frozen 对象；这是空间优势，与查询速度是不同指标。
+`std::unordered_map` 只列对象大小（56 B）和桶数，堆上节点未计入。dense 的总计为对象 + 索引字节 + values capacity；Tessera 的整张表就是对象大小。N=256 的组用 16 个 `uint16_t` dense 索引；N≥4096 改为 `base + uint8_t local_ranks[16]`，组从 48 B 降到 34 B，metadata 降低 29.17%，没有额外全局 rank 表。N>65535 时紧凑组为 36 B。
 
-## 编译期预算与复现
+## 2. 可复用查询的预哈希 token
 
-固定实现把逐 lane 匹配的常量子路径写成精确 SWAR（运行时仍 SSE2）。上一轮独立仿射 uint32 键探针在 GCC 16.2.0 MinGW x64、`-O1 -fsyntax-only`、默认 `-fconstexpr-ops-limit=33554432` 下 N=4096 约 3.86 秒、N=16384 约 49.76 秒成功；更大基准目标设 `-fconstexpr-ops-limit=1000000000`（CMake 对 Clang 用 `-fconstexpr-steps`，本机未验证 Clang）。这只代表那套探针；编译成本随键、哈希、模板实例化、优化级别和构建负载变化。
+`auto t = map.hash_for(query)` 把哈希计算移出重复查询；`find/contains/count/at(query, t)` 仍会探测并校验完整 Key，错误 token 最多漏查，不会返回不等键的值。普通查找没有改变。
 
-CMake 复现（依赖版本与 SHA256 见 CMakeLists）：
+每个 N 各自同进程对照，过滤 `^tessera(_prehashed)?/`，5 次重复，`min_time=0.12s`，随机交错；下表是 5 个 `real_time/N` 样本中位数（ns/查询）。token 在计时循环之前生成，其成本及每个 token 的 8 B 存储**没有**计入。这是重复查询的乐观路径，不是首次查询或建表的耗时。
 
-```bash
-cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
-  -DTESSERA_BUILD_TESTS=OFF -DTESSERA_BUILD_BENCHMARKS=ON
-cmake --build build/bench -j 4
-for n in 64 256 1024 4096 16384; do
-  ./build/bench/tessera_bench_${n}.exe --benchmark_min_time=0.15s \
-    --benchmark_repetitions=5 --benchmark_enable_random_interleaving=true
-done
-```
+| 数据集 | 流量 | N=256 普通 → token | 下降 | N=4096 普通 → token | 下降 |
+|---|---|---:|---:|---:|---:|
+| id64 | hit | 5.47 → 3.99 | 27.1% | 5.34 → 4.83 | 9.5% |
+| id64 | miss | 3.51 → 2.48 | 29.3% | 3.06 → 2.94 | 3.9% |
+| id64 | mixed90_zipf | 5.27 → 3.87 | 26.5% | 4.99 → 4.57 | 8.5% |
+| uuid36 | hit | 30.05 → 17.84 | 40.6% | 38.94 → 25.37 | 34.8% |
+| uuid36 | miss | 10.28 → 3.28 | 68.1% | 12.64 → 3.56 | 71.8% |
+| uuid36 | mixed90_zipf | 26.02 → 15.31 | 41.1% | 33.57 → 19.89 | 40.8% |
+| rest_url | hit | 29.68 → 18.59 | 37.4% | 50.43 → 34.17 | 32.2% |
+| rest_url | miss | 13.61 → 3.35 | 75.4% | 19.83 → 3.27 | 83.5% |
+| rest_url | mixed90_zipf | 25.71 → 15.11 | 41.2% | 37.82 → 24.04 | 36.4% |
+| dotted_key | hit | 22.42 → 15.18 | 32.3% | 40.32 → 27.62 | 31.5% |
+| dotted_key | miss | 10.19 → 3.08 | 69.7% | 15.43 → 3.32 | 78.4% |
+| dotted_key | mixed90_zipf | 20.52 → 13.12 | 36.1% | 32.44 → 20.76 | 36.0% |
 
-离线时可用 `FETCHCONTENT_SOURCE_DIR_GOOGLE_BENCHMARK`、`FETCHCONTENT_SOURCE_DIR_FROZEN`、`FETCHCONTENT_SOURCE_DIR_UNORDERED_DENSE`（测试另需 `FETCHCONTENT_SOURCE_DIR_GOOGLETEST`）。同机 xmake 包（Google Benchmark 1.9.5）也成功构建并运行了 N=1024 过滤烟测；上面的最终表只来自 CMake 的 Google Benchmark 1.10.0 完整两轮。xmake 基准参数直接跟 target，不需要 `--`。
+N=4096 时，长字符串 hit 下降 31.5–34.8%，mixed 下降 36.0–40.8%，miss 下降 71.8–83.5%；普通路径本身最慢的 miss 从约 12.6–19.8 ns 降到 3.3–3.6 ns。相反，`id64` 只有 3.9–9.5% 下降：整数与 token 都很快，访存／分组探测占比更高。N=256 的 `id64` 为 26.5–29.3%，长字符串 hit/mixed 约 32–41%。
+相对收益是同一进程内普通路径与 token 路径的比较，不与上面的 dense 数字跨轮比较。它缩短了长键哈希的依赖链，但只有同一查询会被重复使用时才能兑现。
+
+## 3. 已做的优化与淘汰实验
+
+- **中长键哈希（第 7 轮）**：17–144 B 从通用 XXH64 流改为首尾和受限范围内独立 16 B 块的 MUM 级联；≤16 B 与 >144 B 保留专用路径。进入更重分支前先经过一个 `noinline` 分派器，避免代码膨胀拖慢短键。相对旧实现的配对 `real_time` 改善中位数 29.7%；短 16 B 合成用例基本持平。
+- **布局（第 8 轮）**：把密集 rank 压进每组：`N≥4096` 用 8 位局部 rank 加基址；小表保留直接索引，因为全尺寸紧凑布局让 N=1024 合成整数命中去掉约 16%。与第 7 轮交替配对，N=16384 的 12 个 Tessera 点 `real_time` 改善 6.0–21.1%（中位数 12.55%）；N=4096 的 id64 hit/miss/mixed 为 +17.2% / +25.4% / +19.9%，长字符串在噪声附近。
+- **未采用**：16 位组内 4-bit 紧压 rank（32 B/组）；`-mavx2` 的 VEX 128；AVX2 32-lane 组；AVX2 + 32-lane 紧凑组。这些候选有省内存或个别变快，但整数 miss/mixed 或长键路径出现稳定回退，或没有稳定收益。生产仍走可移植 SSE2，不依赖 `-march=native`。
+- **采样限制**：gperftools 2.19.3 的 CPU profiler 未移植到 Windows，这个便携环境没有 gperftools 热点报告；Samply 也因缺 `xperf` 未能运行。定位来自源码访问链、旧/新配对和分阶段微探针（哈希阶段约 19.4→7.5 ns 的诊断探针，不是硬件计数器）。因此这里不宣称某个缓存 miss 或分支比例已被采样证明。
+
+## 4. 为什么编译期算好仍不一定最快
+
+常量求值只移除了**构造**：运行时的分配、插入、重试和哈希参数搜索已经在编译期完成。未知查询仍须依次做：哈希全部查询字节 → 指纹/起始组 → 载入一组指纹做 SIMD 比较 → 取 dense rank → 随机访问 `entries_` 并验证完整键 → 返回 value；不匹配时还可能探测下一组。编译期不能预知未知 key 的哈希，也不能省掉键比较。
+
+分组查找是用 metadata 预过滤，再访问键值，这是两层必要访问而不是重复哈希层；entries 已按 rank 连续排列。长字符串的哈希和比较、指针/视图跳转及 cache 随机访问都是实际工作。本库在短整数和小表上更有竞争力，长键 hit 仍输给 dense；预哈希 token 给重复查询提供了另一种可测的缩短路径。
+
+## 复现
+
+- 场景源码：`benchmarks/tessera_scenarios.cpp`；标准 48 个单元的数值在 `scenario_results.csv`（不含新增的 `tessera_prehashed` 扩展）。
+- 固定 16 B 字符串/整数的合成套件在 `benchmarks/tessera_benchmarks.cpp`，用于隔离布局和哈希变化；本文不再复制与当前代码轮次不同的旧合成表。
+- 构建与 CI 命令见根目录 README；读取 JSON 后按 `run_type=iteration` 取 `real_time / N` 的中位数即可重建表。早期轮次的完整叙述和备份数据留在 Git 历史中。

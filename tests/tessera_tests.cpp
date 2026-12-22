@@ -34,6 +34,24 @@ static_assert(std::same_as<decltype(http)::value_type, std::pair<std::string_vie
 static_assert(std::same_as<decltype(http)::iterator, decltype(http)::const_iterator>);
 static_assert(noexcept(http.find("OK"sv)) && noexcept(http.contains("OK"sv)));
 
+// Opaque prehashed lookups: reuse a token for repeated queries, with the same
+// verification against the stored key on every candidate.  Raw integers cannot
+// be silently used as tokens.
+using http_hashed_key = decltype(http)::hashed_key;
+static_assert(!std::constructible_from<http_hashed_key, std::uint64_t>);
+static_assert(!std::convertible_to<std::uint64_t, http_hashed_key>);
+static_assert(!std::default_initializable<http_hashed_key>);
+static_assert(sizeof(http_hashed_key) == sizeof(std::uint64_t));
+inline constexpr auto ok_hash = http.hash_for("OK"sv);
+static_assert(ok_hash == http.hash_for("OK"));
+static_assert(ok_hash == http.hash_for(std::string{"OK"}));
+static_assert(http.find("OK"sv, ok_hash) == http.find("OK"sv));
+static_assert(http.contains("CREATED"sv, http.hash_for("CREATED"sv)));
+static_assert(http.count("NO CONTENT"sv, http.hash_for("NO CONTENT"sv)) == 1);
+static_assert(http.at("NOT FOUND"sv, http.hash_for("NOT FOUND"sv)) == 404);
+static_assert(http.find("missing"sv, http.hash_for("missing"sv)) == http.end());
+static_assert(!http.contains("missing"sv, http.hash_for("missing"sv)));
+
 // Class-type NTTP: the structural integer-key table carries no owning pointers.
 inline constexpr auto number_table = tessera::make_map<int, int>({3, 30}, {1, 10}, {2, 20});
 template <auto Table> constexpr int value_of(int key) { return Table.at(key); }
@@ -119,6 +137,21 @@ static_assert(folded_headers.find("missing-header") == folded_headers.end());
 inline constexpr auto folded_reordered = tessera::make_map<std::string_view, int, folded_hash, folded_equal>(
     {"x-request-id-long", 3}, {"ACCEPT", 2}, {"content-type", 1});
 static_assert(folded_headers == folded_reordered);
+
+// ankerl::unordered_dense uses a type tag (is_avalanching = void) on some
+// third-party hashers.  Accept it as the same opt-out as a bool constant.
+struct void_tagged_hash {
+    using is_avalanching = void;
+    constexpr std::uint64_t operator()(std::uint64_t value) const noexcept {
+        return value * 0x9e3779b97f4a7c15ULL;
+    }
+};
+static_assert(tessera::detail::hash_is_avalanching_v<void_tagged_hash>);
+static_assert(!tessera::detail::hash_is_avalanching_v<folded_hash>);
+inline constexpr auto tagged_table = tessera::make_map<std::uint64_t, int, void_tagged_hash>(
+    {1, 10}, {2, 20}, {3, 30});
+static_assert(tagged_table.at(3) == 30 && tagged_table.find(4) == tagged_table.end());
+static_assert(tagged_table.at(2, tagged_table.hash_for(2)) == 20);
 
 constexpr std::uint64_t splitmix64(std::uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ULL;
@@ -350,6 +383,17 @@ TEST(TesseraMap, RuntimeLookupAndErrors) {
     EXPECT_EQ(http.at(std::string{"CREATED"}), 201);
     EXPECT_EQ(http.count(std::string{"OK"}), 1u);
     EXPECT_EQ(http[std::string_view{"NOT FOUND"}], 404);
+    const auto not_found_hash = http.hash_for("NOT FOUND"sv);
+    EXPECT_EQ(http.find("NOT FOUND"sv, not_found_hash), http.find("NOT FOUND"sv));
+    EXPECT_TRUE(http.contains("NOT FOUND"sv, not_found_hash));
+    EXPECT_EQ(http.count("NOT FOUND"sv, not_found_hash), 1u);
+    EXPECT_EQ(http.at("NOT FOUND"sv, not_found_hash), 404);
+    const auto missing_hash = http.hash_for("missing"sv);
+    EXPECT_EQ(http.find("missing"sv, missing_hash), http.end());
+    EXPECT_FALSE(http.contains("missing"sv, missing_hash));
+    EXPECT_EQ(http.count("missing"sv, missing_hash), 0u);
+    try { (void)http.at("missing"sv, missing_hash); FAIL() << "prehashed at() should reject a missing key"; }
+    catch (const tessera::out_of_range&) {}
     EXPECT_EQ(own.at(std::string{"two"}), 2);
     EXPECT_EQ(own.find(std::string_view{"four"}), own.end());
     try { (void)http.at("TEAPOT"sv); FAIL() << "at() should reject a missing key"; }

@@ -2,9 +2,8 @@
 --   xmake build tessera_tests && xmake run tessera_tests
 add_rules("mode.debug", "mode.release")
 
-set_config("sdk", "F:\\msys2\\ucrt64")
-set_toolchains("mingw")
-set_plat("mingw")
+-- Let xmake detect the host toolchain. The CMake build is the cross-platform
+-- contract; this file is the optional quick, local iteration path.
 
 -- Keep compile_commands.json up to date for clangd/clice.
 add_rules("plugin.compile_commands.autoupdate")

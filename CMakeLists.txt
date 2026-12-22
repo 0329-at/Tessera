@@ -7,19 +7,28 @@ target_include_directories(tessera INTERFACE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 target_compile_features(tessera INTERFACE cxx_std_23)
 
-add_executable(tessera_demo src/main.cpp)
-target_link_libraries(tessera_demo PRIVATE tessera::tessera)
-set_target_properties(tessera_demo PROPERTIES
-    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    foreach(target tessera_demo)
+function(tessera_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
-    endforeach()
-endif()
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # GCC's <print> symbols live in the separate stdc++exp library.
-    target_link_libraries(tessera_demo PRIVATE stdc++exp)
+    endif()
+endfunction()
+
+option(TESSERA_BUILD_DEMO "Build the std::print demo (needs C++23 <print>)" ON)
+if(TESSERA_BUILD_DEMO)
+    add_executable(tessera_demo src/main.cpp)
+    target_link_libraries(tessera_demo PRIVATE tessera::tessera)
+    set_target_properties(tessera_demo PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    tessera_enable_warnings(tessera_demo)
+    # libstdc++'s <print> symbols live in the separate stdc++exp library. clang in
+    # GNU mode also uses libstdc++ on the Linux CI runner.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
+       (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU"))
+        target_link_libraries(tessera_demo PRIVATE stdc++exp)
+    endif()
 endif()
 
 option(TESSERA_BUILD_TESTS "Build the Tessera test executable" ON)
@@ -38,8 +47,14 @@ if(TESSERA_BUILD_TESTS)
     target_link_libraries(tessera_tests PRIVATE tessera::tessera GTest::gtest)
     set_target_properties(tessera_tests PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(tessera_tests PRIVATE -Wall -Wextra -Wpedantic)
+    tessera_enable_warnings(tessera_tests)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(tessera_tests PRIVATE -fconstexpr-ops-limit=1000000000)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(tessera_tests PRIVATE -fconstexpr-steps=1000000000)
+    elseif(MSVC)
+        # This test translation unit instantiates several large compile-time tables.
+        target_compile_options(tessera_tests PRIVATE /constexpr:steps1000000000 /bigobj)
     endif()
     add_test(NAME tessera_tests COMMAND tessera_tests)
 endif()
@@ -78,9 +93,7 @@ if(TESSERA_BUILD_BENCHMARKS)
             tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
         set_target_properties(tessera_bench_${n} PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(tessera_bench_${n} PRIVATE -Wall -Wextra -Wpedantic)
-        endif()
+        tessera_enable_warnings(tessera_bench_${n})
         if(n GREATER_EQUAL 4096)
             if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
                 target_compile_options(tessera_bench_${n} PRIVATE
@@ -107,9 +120,7 @@ if(TESSERA_BUILD_BENCHMARKS)
             tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
         set_target_properties(tessera_scenarios_${n} PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(tessera_scenarios_${n} PRIVATE -Wall -Wextra -Wpedantic)
-        endif()
+        tessera_enable_warnings(tessera_scenarios_${n})
         if(n GREATER_EQUAL 4096)
             if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
                 target_compile_options(tessera_scenarios_${n} PRIVATE

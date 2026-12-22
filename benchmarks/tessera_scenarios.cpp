@@ -454,6 +454,30 @@ void lookup_sequence(benchmark::State& state, const Table& table, const Queries&
     state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
 }
 
+// Precomputed-token lookup: hashing happens once in setup, the timed loop still
+// probes the group and verifies the full key.  Tokens are opaque and map-bound;
+// this is the opt-in fast path for clients that reuse the same queries.
+template <class Table, class Queries>
+void lookup_sequence_prehashed(benchmark::State& state, const Table& table, const Queries& queries) {
+    using token_type = typename Table::hashed_key;
+    std::vector<token_type> tokens;
+    tokens.reserve(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        tokens.push_back(table.hash_for(queries[i]));
+    }
+    std::uint64_t checksum = 0;
+    for (auto _ : state) {
+        for (std::size_t i = 0; i < N; ++i) {
+            const auto it = table.find(queries[i], tokens[i]);
+            if (it != table.end()) {
+                checksum += static_cast<std::uint64_t>(it->second);
+            }
+        }
+        benchmark::DoNotOptimize(checksum);
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
+}
+
 // W: 0 uniform hit, 1 uniform miss, 2 mixed 90% Zipf hits + 10% misses.
 template <int W, class Table, class Queries>
 void lookup_workload(benchmark::State& state, const Table& table, const Queries& queries) {
@@ -483,12 +507,29 @@ void run_scenario(benchmark::State& state) {
     }
 }
 
+template <class Tag, int W>
+void run_prehashed(benchmark::State& state) {
+    const auto& queries = get_query_sets<Tag>();
+    const auto& table = compile_tables<Tag>::tessera_map;
+    if constexpr (W == 0) {
+        lookup_sequence_prehashed(state, table, queries.hit);
+    } else if constexpr (W == 1) {
+        lookup_sequence_prehashed(state, table, queries.miss);
+    } else {
+        lookup_sequence_prehashed(state, table, queries.mixed);
+    }
+}
+
 template <class Tag>
 void register_dataset() {
     const std::string base = std::string(Tag::name()) + "/";
     benchmark::RegisterBenchmark("tessera/" + base + "hit", &run_scenario<Tag, 0, 0>);
     benchmark::RegisterBenchmark("tessera/" + base + "miss", &run_scenario<Tag, 1, 0>);
     benchmark::RegisterBenchmark("tessera/" + base + "mixed90_zipf", &run_scenario<Tag, 2, 0>);
+    // Tessera-only extension: the same queries via a reusable opaque hash token.
+    benchmark::RegisterBenchmark("tessera_prehashed/" + base + "hit", &run_prehashed<Tag, 0>);
+    benchmark::RegisterBenchmark("tessera_prehashed/" + base + "miss", &run_prehashed<Tag, 1>);
+    benchmark::RegisterBenchmark("tessera_prehashed/" + base + "mixed90_zipf", &run_prehashed<Tag, 2>);
     benchmark::RegisterBenchmark("unordered_dense/" + base + "hit", &run_scenario<Tag, 0, 1>);
     benchmark::RegisterBenchmark("unordered_dense/" + base + "miss", &run_scenario<Tag, 1, 1>);
     benchmark::RegisterBenchmark("unordered_dense/" + base + "mixed90_zipf", &run_scenario<Tag, 2, 1>);

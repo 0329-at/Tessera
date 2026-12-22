@@ -25,8 +25,15 @@
 #include <type_traits>
 #include <utility>
 
-#if defined(__SSE2__)
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define TESSERA_DETAIL_HAS_SSE2 1
 #include <emmintrin.h>
+#else
+#define TESSERA_DETAIL_HAS_SSE2 0
+#endif
+
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -83,14 +90,44 @@ __extension__ using uint128_t = unsigned __int128;
 // On x86-64 this is one `mul`; unlike a single multiply it mixes every input
 // bit into both ends of the result.  `mum_mix` below specialises it to the
 // table's normalizer; the short-string hash feeds both arbitrary operands.
-constexpr std::uint64_t mum_pair(std::uint64_t lhs, std::uint64_t rhs) noexcept {
+struct wide_product {
+    std::uint64_t low;
+    std::uint64_t high;
+};
+
+// Portable, constexpr 64x64 -> 128-bit product. The musl-style limb split
+// below is also used to reproduce _umul128 during MSVC constant evaluation:
+// a map built at compile time must hash identically to one built at runtime.
+constexpr wide_product multiply_wide(std::uint64_t lhs, std::uint64_t rhs) noexcept {
 #if defined(__SIZEOF_INT128__)
     const uint128_t product = static_cast<uint128_t>(lhs) * rhs;
-    return static_cast<std::uint64_t>(product) ^
-           static_cast<std::uint64_t>(product >> 64);
+    return {static_cast<std::uint64_t>(product), static_cast<std::uint64_t>(product >> 64)};
 #else
-    return mix64(lhs * rhs);
+    const std::uint64_t lhs_low = static_cast<std::uint32_t>(lhs);
+    const std::uint64_t lhs_high = static_cast<std::uint32_t>(lhs >> 32);
+    const std::uint64_t rhs_low = static_cast<std::uint32_t>(rhs);
+    const std::uint64_t rhs_high = static_cast<std::uint32_t>(rhs >> 32);
+    const std::uint64_t low_product = lhs_low * rhs_low;
+    const std::uint64_t cross_low = lhs_low * rhs_high;
+    const std::uint64_t cross_high = lhs_high * rhs_low;
+    const std::uint64_t middle = (low_product >> 32) +
+                                  static_cast<std::uint32_t>(cross_low) +
+                                  static_cast<std::uint32_t>(cross_high);
+    return {static_cast<std::uint32_t>(low_product) | (middle << 32),
+            lhs_high * rhs_high + (cross_low >> 32) + (cross_high >> 32) + (middle >> 32)};
 #endif
+}
+
+constexpr std::uint64_t mum_pair(std::uint64_t lhs, std::uint64_t rhs) noexcept {
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (!std::is_constant_evaluated()) {
+        unsigned __int64 high = 0;
+        const unsigned __int64 low = _umul128(lhs, rhs, &high);
+        return static_cast<std::uint64_t>(low) ^ static_cast<std::uint64_t>(high);
+    }
+#endif
+    const wide_product product = multiply_wide(lhs, rhs);
+    return product.low ^ product.high;
 }
 
 // General string hashing uses a one-shot XXH64 construction:
@@ -512,7 +549,10 @@ struct layout_state {
 
 template <class Hash>
 inline constexpr bool hash_is_avalanching_v = []() constexpr {
-    if constexpr (requires { Hash::is_avalanching; }) {
+    // ankerl::unordered_dense uses a nested type tag (is_avalanching = void).
+    if constexpr (requires { typename Hash::is_avalanching; }) {
+        return true;
+    } else if constexpr (requires { static_cast<bool>(Hash::is_avalanching); }) {
         return static_cast<bool>(Hash::is_avalanching);
     } else {
         return false;
@@ -581,7 +621,7 @@ constexpr std::uint64_t matching_byte_mask(std::uint64_t word, std::uint64_t rep
 
 constexpr std::uint64_t matching_lanes(const std::array<std::uint8_t, group_width>& fingerprints,
                                        std::uint8_t wanted) noexcept {
-#if defined(__SSE2__)
+#if TESSERA_DETAIL_HAS_SSE2
     if (!std::is_constant_evaluated()) {
         const __m128i bytes = _mm_loadu_si128(
             reinterpret_cast<const __m128i*>(fingerprints.data()));
@@ -716,6 +756,20 @@ public:
     using const_reference = const value_type&;
     using group_type = typename types::group_type;
 
+    // Opaque, map-specific table hash.  It deliberately has no public
+    // constructor from an integer, so a raw hash cannot be mistaken for a
+    // token.  Reuse one token for repeated lookups of equal queries.
+    class hashed_key {
+        std::uint64_t hash_;
+        constexpr explicit hashed_key(std::uint64_t hash) noexcept : hash_(hash) {}
+        friend class map;
+
+    public:
+        constexpr hashed_key(const hashed_key&) noexcept = default;
+        constexpr hashed_key& operator=(const hashed_key&) noexcept = default;
+        friend constexpr bool operator==(const hashed_key&, const hashed_key&) noexcept = default;
+    };
+
     // Public to keep the type structural for template<auto Map> parameters.
     std::array<value_type, N> entries_;
     std::array<group_type, group_count_> groups_;
@@ -753,6 +807,16 @@ public:
         return find_impl(key);
     }
 
+    // Precompute the table hash of any query accepted by the regular find.
+    // The token is layout-independent for this map type; a different N or
+    // Hash requires another token from that map's hash_for().
+    template <class Query>
+        requires detail::queryable<Hash, Equal, Key, Query>
+    static constexpr hashed_key hash_for(const Query& query)
+        noexcept(std::is_nothrow_invocable_v<Hash, const Query&>) {
+        return hashed_key{detail::table_hash<Hash, Key>(query)};
+    }
+
     template <class Query>
         requires(is_heterogeneous_query_v<Query>)
     TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator find(const Query& query) const
@@ -761,9 +825,31 @@ public:
         return find_impl(query);
     }
 
+    // The two-argument lookup reuses hash_for() and still verifies the full key.
+    // Precondition: token was produced by hash_for() on an equal query from a
+    // map with the same Key, Hash and N.  A mismatched token may miss an entry;
+    // it can never return an entry whose stored key is unequal to query.
+    template <class Query>
+        requires detail::queryable<Hash, Equal, Key, Query>
+    TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator
+    find(const Query& query, const hashed_key& token) const
+        noexcept(std::is_nothrow_invocable_v<Hash, const Query&> &&
+                 std::is_nothrow_invocable_v<Equal, const key_type&, const Query&>) {
+        return find_hashed(query, token.hash_);
+    }
+
     TESSERA_DETAIL_FORCE_INLINE constexpr bool contains(const key_type& key) const
         noexcept(noexcept(find(key))) {
         return find(key) != end();
+    }
+
+
+    template <class Query>
+        requires detail::queryable<Hash, Equal, Key, Query>
+    TESSERA_DETAIL_FORCE_INLINE constexpr bool
+    contains(const Query& query, const hashed_key& token) const
+        noexcept(noexcept(find(query, token))) {
+        return find(query, token) != end();
     }
 
     template <class Query>
@@ -779,6 +865,14 @@ public:
     }
 
     template <class Query>
+        requires detail::queryable<Hash, Equal, Key, Query>
+    TESSERA_DETAIL_FORCE_INLINE constexpr size_type
+    count(const Query& query, const hashed_key& token) const
+        noexcept(noexcept(find(query, token))) {
+        return contains(query, token) ? size_type{1} : size_type{0};
+    }
+
+    template <class Query>
         requires(is_heterogeneous_query_v<Query>)
     TESSERA_DETAIL_FORCE_INLINE constexpr size_type count(const Query& query) const
         noexcept(noexcept(find(query))) {
@@ -786,6 +880,12 @@ public:
     }
 
     constexpr const Value& at(const key_type& key) const { return at_impl(key); }
+
+    template <class Query>
+        requires detail::queryable<Hash, Equal, Key, Query>
+    constexpr const Value& at(const Query& query, const hashed_key& token) const {
+        return at_hashed(query, token.hash_);
+    }
 
     template <class Query>
         requires(is_heterogeneous_query_v<Query>)
@@ -808,6 +908,18 @@ private:
             return end();
         } else {
             const std::uint64_t hash = detail::table_hash<Hash, Key>(query);
+            return find_hashed(query, hash);
+        }
+    }
+
+    template <class Query>
+    TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator
+    find_hashed(const Query& query, std::uint64_t hash) const
+        noexcept(std::is_nothrow_invocable_v<Hash, const Query&> &&
+                 std::is_nothrow_invocable_v<Equal, const key_type&, const Query&>) {
+        if constexpr (N == 0) {
+            return end();
+        } else {
             const std::uint8_t fingerprint = detail::fingerprint_of(hash);
             std::size_t group = detail::home_group(hash, group_count_, group_bits_);
             std::size_t delta = 0;
@@ -841,6 +953,15 @@ private:
     template <class Query>
     constexpr const Value& at_impl(const Query& query) const {
         const const_iterator it = find_impl(query);
+        if (it == end()) {
+            throw out_of_range{"tessera::map::at: key not found"};
+        }
+        return it->second;
+    }
+
+    template <class Query>
+    constexpr const Value& at_hashed(const Query& query, std::uint64_t hash) const {
+        const const_iterator it = find_hashed(query, hash);
         if (it == end()) {
             throw out_of_range{"tessera::map::at: key not found"};
         }
