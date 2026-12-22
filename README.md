@@ -2,9 +2,17 @@
 
 ![CI](https://github.com/0329-at/Tessera/actions/workflows/ci.yml/badge.svg)
 
-`tessera` 是一个 C++23 header-only、编译期构造的静态只读哈希表。固定的一组键在常量求值中排好；运行时查询不分配、不插入、不扩容，使用 16-lane 指纹组、SIMD 候选识别和密集 rank。命名空间是 `tessera`，唯一容器是 `tessera::map`。
+**Tessera 是一个 C++23、header-only 的编译期最小完美哈希表。**
 
-它从 [ankerl::unordered_dense](https://github.com/martinus/unordered_dense) 的 grouped fingerprint 布局出发，为不可变数据简化：没有删除标记、rehash 或运行时构建状态。指纹只做过滤，命中仍校验完整 Key；这不是「一次哈希绝无碰撞」的数学完美哈希。
+它不是“把普通哈希表的构造放进 constexpr”那么简单。对给定键集，Tessera 把最贵的部分全部放在编译期：**种子搜索、分桶、冲突位移求解、Bloom 掩码构造、最终槽位排布**。编译期产出的是一个已经求解好的布局；运行时没有探测循环、辅助 rank 表、空槽或扩容状态。
+
+固定键集上的查询因而只需要：
+
+```
+用户哈希 -> 一个 64 位种子乘法 -> bucket word -> Bloom 位 -> entries_[slot] -> 校验完整 Key
+```
+
+命名空间是 `tessera`，容器是 `tessera::map`。
 
 ## 快速开始
 
@@ -16,15 +24,62 @@ using namespace std::literals;
 
 constexpr auto http = tessera::make_map<std::string_view, int>(
     {"OK", 200}, {"CREATED", 201}, {"NOT FOUND", 404});
+
 static_assert(http.at("OK"sv) == 200);
 static_assert(http.find("TEAPOT"sv) == http.end());
 
-// 同一查询重复使用时，可以复用不透明的哈希 token：
+// 重复查询可复用不透明哈希 token（省去用户哈希，仍做完整 Key 校验）：
 constexpr auto not_found_hash = http.hash_for("NOT FOUND"sv);
 static_assert(http.at("NOT FOUND"sv, not_found_hash) == 404);
 ```
 
-需要输出时可使用 C++23 `std::print`（demo 即如此）。GCC 的 `<print>` 链接 `stdc++exp`，仓库构建已处理；不想要 demo 可设 `-DTESSERA_BUILD_DEMO=OFF`。
+demo 使用 C++23 `std::print`；GCC 下它会自动链接 `stdc++exp`。不需要 demo 时设 `-DTESSERA_BUILD_DEMO=OFF`。
+
+## 核心特性
+
+- **编译期求解，不是运行时碰运气**：每个表都有 `seed_`、`bucket_words_`、`entries_`；运行时只有固定数量的指令和访问。
+- **最小完美哈希**：N 个键放入恰好 N 个槽，`entries_` 就是最终槽位表，无需 rank/index 中间数组。
+- **~1 次哈希 + 1 次种子乘法 + 2 次数据访问**：查 bucket word 得到位移与 Bloom 位；查 `entries_[slot]` 得到键值。没有探测链，也没有逐字节组的 SIMD 比较。
+- **未命中也有快速拒绝路径**：bucket word 里的 16/32 位 Bloom 掩码在访问 `entries_` 前过滤绝大多数缺键；即使 Bloom 命中，仍以完整 Key 的 `Equal` 作最终判断。
+- **编译期友好的现代 C++**：`constexpr` 查询、结构性非类型模板参数（NTTP）、透明查询、可定制 `Hash`/`Equal`、`hashed_key` 预哈希 token、owning key、move-only value。
+- **小内存、无分配**：表是普通 `std::array` 数据，可放在 `.rodata`；运行时不分配、不修改。
+
+## 编译期求解出的布局
+
+对 64 位表哈希 `h`，存在表里的核心参数是一个奇数 64 位乘子 `seed_`：
+
+```
+mixed  = h * seed_
+bucket = reduce32(high32(mixed), N)
+base   = reduce32(low32(mixed), N)
+word   = bucket_words_[bucket]
+if ((word >> displacement_bits) 的 Bloom 位不含 h 的位) return end;
+slot   = (base + (word & displacement_mask)) mod N
+if (entries_[slot].first != query) return end;
+return &entries_[slot];
+```
+
+- `reduce32(x, N)` 在 N 是 2 的幂时是取高 `log2(N)` 位的右移；否则是一次 Lemire fast-range 乘法 `floor(x*N/2^32)`。
+- `N = 65536` 及以下：bucket word 为 `uint32_t`，低位是位移，高位是 16 位 Bloom 掩码；更大时为 `uint64_t` + 32 位 Bloom。
+- Bloom 掩码是桶内所有 key 各置一个 hash 派生 bit 的 OR。空桶掩码为 0，永不放行。Bloom 只会误放行、不会漏掉存在的键。
+
+### 编译期做了什么
+
+1. 对所有键各计算一次 64 位表哈希（种子重试时复用）。
+2. 每次种子尝试按 `bucket` 计数排序分桶；桶内 `base` 有重复则直接换 seed。
+3. 桶按大小降序放置：每个桶搜索一个循环位移 `d ∈ [0, N)`，使桶内所有键的 `(base + d) mod N` 不同且不占用已有槽。单键桶用**后继并查集**直接找下一空槽；多键桶顺序扫描 `d`。
+4. 成功时，将 `entries_` 重排为槽位顺序，把位移与桶 Bloom 掩码压进 `bucket_words_`。失败则尝试下一个确定性奇数 seed，最多 256 次。
+5. 若首次失败，会先区分**重复 Key** 与**两个不同 Key 共用同一 64 位哈希**，分别给出明确的 `construction_error`。
+
+同一键集与策略得到与输入顺序无关的确定性布局。公开的 `entries_`、`bucket_words_`、`seed_` 只为 structural NTTP 而公开，调用方不应修改。
+
+### 代价
+
+- 编译时间就是求解时间；每个 seed O(N)，多键桶的位移扫描最坏可到 O(N²)。N=16384 的单表在本机 GCC 16.2 `-O2` 下约 28 秒，主要花在常量求值与生成对象上。
+- CMake 为测试与基准放宽了常量求值限制：GCC `-fconstexpr-ops-limit=1000000000`、Clang `-fconstexpr-steps=1000000000`、MSVC `/constexpr:steps1000000000`。大表建议拆到独立翻译单元。
+- 未知查询仍必须哈希完整 Key 并校验完整 Key；只有**查询本身是编译期常量**时，编译器才能把整个查找折叠成常量。
+- `Hash` 必须足够分散。两个不同 Key 的 64 位表哈希相同无法通过 seed 修复；构造会抛出带 `same 64-bit hash` 信息的 `construction_error`（编译期为诊断）。因此全常量 hasher 不再被容纳。默认整数/枚举哈希不做额外的 MUM 归一化，字符串哈希内部已 avalanche。
+- C++23 是基线；本机 GCC 16.2 的 `-std=c++26` 支持 constexpr exception，但仍不支持持久化的 constexpr 动态分配，而本布局不依赖它。
 
 ## API
 
@@ -35,11 +90,11 @@ template <class Key, class Value, std::size_t N,
 class tessera::map;
 ```
 
-- `N` 是条目数。键必须唯一；重复键在常量求值中成为编译错误，运行时构造抛 `tessera::construction_error`。`size()`、`empty()` 为静态常量表达式，`begin/end` 按实现相关的密集 rank 顺序迭代，不保证插入顺序。
-- 只读接口：`find`、`contains`、`count`、`at`、`operator[]`。`at` 缺键抛 `tessera::out_of_range`；`operator[]` 要求键存在。键与值的类型别名、标准迭代器别名齐全，`operator==` 按键值映射比较，与输入顺序无关。没有插入、擦除、rehash、allocator 或默认构造。
-- 透明查找：`Hash`/`Equal` 支持时，`std::string_view` 键可直接用字面量、`std::string` 查询。默认字符串比较有逐字节覆盖的快速路径；自定义 `Equal` 始终调用。
-- `Hash`、`Equal` 都是可替换策略，要求空类型、默认可构造、`noexcept` 可调用。默认 hash 覆盖整数、枚举、`std::string_view`、`std::string`，其它类型回退到 `std::hash`（不保证 constexpr）。对于返回至少 64 位的实现，可声明 `static constexpr bool is_avalanching = true`，或像 dense 那样用嵌套类型 `using is_avalanching = void`；否则表会做一次 MUM 归一化。
-- 当 `Key` 和 `Value` 是 structural 类型，表可作非类型模板参数：`template<auto Map> constexpr ...`。
+- `N` 是精确条目数；Key 必须唯一。`size()`、`empty()` 为常量表达式；`begin/end` 按完美哈希槽位顺序迭代（非输入顺序）。
+- 只读接口：`find`、`contains`、`count`、`at`、`operator[]`。`at` 缺键抛 `tessera::out_of_range`；`operator[]` 要求键存在（否则 UB）。`operator==` 按键值映射比较，与输入顺序、内部布局无关。
+- 透明查询：`std::string_view` 键可直接用字面量、`const char*`、`std::string` 查询；默认字符串比较有覆盖每个字节的快速路径。
+- `Hash`、`Equal` 必须是空类型、默认可构造、`noexcept` 可调用。默认可哈希整数、枚举、`std::string_view`、`std::string`；其它类型回退到 `std::hash`（constexpr 不保证）。自定义 hasher 返回至少 64 位且已经 avalanche 时，声明 `static constexpr bool is_avalanching = true`（或 `using is_avalanching = void;`）可跳过 MUM。
+- 键与值都是 structural 类型时，表可作 `template<auto Map>` 的非类型模板参数。
 
 ### 构造语法
 
@@ -48,38 +103,38 @@ class tessera::map;
 constexpr auto status = tessera::make_map<std::string_view, int>(
     {"OK", 200}, {"CREATED", 201});
 
-// 更多条目或已有 pair 数据用 std::array / C 数组；左值复制，右值移动。
+// 更多条目或已有 pair 数据：std::array / C 数组；左值复制，右值移动。
 constexpr std::array entries{std::pair{1, 10}, std::pair{2, 20}};
 constexpr auto numbers = tessera::make_map(entries);
 constexpr auto empty = tessera::make_map<int, int>();
 ```
 
-刻意不支持 `make_map(std::pair{...}, ...)` 的对象直传，也没有字符串字面量 DSL：要么用显式类型的 `{key, value}`，要么用数组。自定义策略写在 `Key, Value` 后，例如 `make_map<Key, Value, MyHash, MyEqual>(items)`。
+不接收 `make_map(std::pair{...}, ...)` 的对象直传，也没有字符串字面量 DSL：要么显式写 `{key, value}`，要么传数组。自定义策略写在 `Key, Value` 后面：`make_map<Key, Value, MyHash, MyEqual>(items)`。
 
 ### 预哈希查询
 
-`hashed_key hash_for(query)` 返回绑定此表的 8 B 不透明 token（不能从裸整数隐式构造）。把 token 与查询一起缓存后，`find/contains/count/at(query, token)` 省去重复哈希；仍会探测并校验完整 Key。token 必须来自同一 Key/Hash/N 的表并对应相等的查询；不匹配的 token 正确表现为未找到，不会返回不等键的 value。没有 `operator[]` 的 token 重载。
+`hashed_key hash_for(query)` 返回 8 B 不透明 token（不能由裸整数隐式构造）。将其与查询缓存后，`find/contains/count/at(query, token)` 跳过用户哈希；seed 乘法、Bloom 过滤、slot 求解与完整 Key 校验仍然执行。token 必须来自同一 Key/Hash/N 的表且对应相等查询；不匹配的 token 行为为未找到，不会返回不等键的 value。没有 token 版 `operator[]`。
 
-## 数据结构与构建
+## 性能
 
-- 公开的 `entries_` 是 `std::array<std::pair<Key, Value>, N>`，已按 dense rank 排好。`groups_` 每 16 lane 保存 16 个 `uint8_t` 指纹及 rank 定位信息；`N < 4096` 时每组是 16 个 `uint16_t` 索引（48 B）；`N ≥ 4096` 时改成 `Index base` + 16 个 `uint8_t local_ranks`（16 位基址 34 B，`N>65535` 时 32 位基址 36 B）。没有额外全局 rank 表。这些数组公开是为了 structural NTTP，调用者不应修改。
-- 目标负载 4/5：组数从 `ceil(ceil(5N/4)/16)` 向上取到 2 的幂，所以实际负载常约 0.5；这换来了更短的三角探测。`N ≤ UINT32_MAX`，`sizeof(map)` 就是整表大小（Key/Value 自身持有的堆资源除外）。
-- 编译期构造在常量求值中逐个哈希键、探测组并找空 lane；重复键用 `Equal` 检查。最后按组/lane 赋 dense rank 并重排 `entries_`。算法是确定性的，不需要保存种子或工作表；参数推导过程见 [基准记录](benchmarks/RESULTS.md)。
-- 运行时查询：哈希一次 → 低 8 位指纹（0 映射为 8）与高位选起始组 → SSE2 比较 16 个指纹 → 取候选 lane 的 rank，访问 `entries_[rank]` 验证 Key → 命中返回迭代器；当前组有空 lane 且无匹配则返回 `end()`，否则继续三角探测。常量求值没有 SIMD intrinsics，改用精确的 SWAR 字节掩码。
-- 默认字符串哈希按长度分路径：≤16 B 用首尾重叠字 + MUM；17–144 B 用独立 16 B 块的 MUM 级联；>144 B 用 XXH64 结构。重分支通过 `noinline` 分派，避免扩大短键热路径的代码体积。实现为 GCC/Clang 与 MSVC 都保留了 SIMD 和 128 位乘法路径，但本机只实测 GCC 16.2.0；其余平台由 CI 验证。
+2026-12-23，本机 i7-4700MQ / GCC 16.2 / `-O2 -DNDEBUG`：同进程配对比较**旧分组指纹后端**与当前完美哈希后端。N=1024 / 4096 / 16384，每组取中位数（ns/查询）：
 
-## 性能结论
+| N | Key | hit：旧 → 新 | miss：旧 → 新 |
+|---:|---|---:|---:|
+| 1024 | `uint64_t` | 5.55 → 3.28 | 4.01 → 2.33 |
+| 1024 | 16 B `string_view` | 10.24 → 7.20 | 6.51 → 3.75 |
+| 4096 | `uint64_t` | 5.17 → 3.74 | 3.41 → 2.49 |
+| 4096 | 16 B `string_view` | 11.53 → 8.53 | 6.97 → 4.40 |
+| 16384 | `uint64_t` | 6.49 → 5.58 | 3.78 → 2.66 |
+| 16384 | 16 B `string_view` | 18.32 → 14.66 | 9.56 → 7.08 |
 
-完整的四库多规模、多数据集结果、内存和优化过程见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)（CSV 是原始中位数）。2026-12-22 笔记本环境、`-O2 -DNDEBUG` 的主要结论：
+所有 12 个单元改善：命中约 **−14% 到 −41%**，未命中约 **−26% 到 −42%**。命中热路径的优化包括：默认整数不做重复 MUM、恰好 16 B 的字符串只做一次 128 位 MUM、每个表只有一次 64 位 seed 乘法、无探测循环。完整数据、对象大小、被淘汰的实验与复现方法见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)；调研记录见 [docs/compile-time-perfect-hash-research.md](docs/compile-time-perfect-hash-research.md)。
 
-- 第 8 轮布局改动让 N=16384 的 12 个 Tessera 场景点相对上一轮全部改善，配对 `real_time` 中位数 −12.55%；N=4096 的整数查询改善约 17–25%。所有历史候选的收益与回退都在 RESULTS 中，不把编译成功或更小内存当作更快。
-- 四库全量扫描中 dense 在 36 个可比单元中 29 个更快；Tessera 在 N=16384 的 id64 三个流量点及少数 miss 上领先，长字符串 hit/mixed 仍由 dense 领先。Tessera 比 `std::unordered_map` 全部 36 点快，比 frozen 的 24 个可比点中 23 个快。
-- 复用 token（同进程、普通查询 vs token）：N=256 中 `rest_url` hit 29.68→18.59 ns（−37.4%），miss 13.62→3.35 ns（−75.4%）；N=4096 中字符串 miss 降 71.8–83.5%。收益不含 token 的生成与 8 B/条存储，不能用它和普通 dense 查询直接比。
-- **constexpr 只消除构造**。未知查询仍需哈希、SIMD 过滤、rank 访问和完整键比较；编译期无法替运行期做这些工作。
+这些是共享 CPU 上的本地微基准，不是跨库的普遍排名；`unordered_dense` 等仍是有力对照。本库的说法仅限“固定槽位布局下，单次查找需要的最少工作”。
 
 ## 构建、测试与 CI
 
-推荐 CMake ≥ 3.28；依赖均由 FetchContent 固定版本与 SHA256。
+推荐 CMake ≥ 3.28；依赖由 FetchContent 固定版本与 SHA256。
 
 ```bash
 cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -88,7 +143,7 @@ ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo        # Windows: build/ci/tessera_demo.exe
 ```
 
-选项：`TESSERA_BUILD_TESTS`（默认 ON）、`TESSERA_BUILD_DEMO`（默认 ON）、`TESSERA_BUILD_BENCHMARKS`（默认 OFF）。开启基准后用 `TESSERA_BENCHMARK_SIZES` / `TESSERA_SCENARIO_SIZES` 选择实例化规模，例如：
+选项：`TESSERA_BUILD_TESTS`（默认 ON）、`TESSERA_BUILD_DEMO`（默认 ON）、`TESSERA_BUILD_BENCHMARKS`（默认 OFF）。基准规模通过 `TESSERA_BENCHMARK_SIZES` / `TESSERA_SCENARIO_SIZES` 选择，例如：
 
 ```bash
 cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -98,15 +153,15 @@ cmake --build build/bench --target tessera_scenarios_256 --parallel 4
 ./build/bench/tessera_scenarios_256 --benchmark_min_time=0.12s --benchmark_repetitions=5
 ```
 
-[CI](.github/workflows/ci.yml) 在 Ubuntu 上跑 GCC 14 的测试与 `std::print` demo、Clang 18 的测试，以及 GCC 的 Google Benchmark 烟测；Windows runner 用 MSVC 跑测试与 demo。测试是 6 个 GoogleTest 用例加编译期断言，覆盖 constexpr/运行时查询、显式花括号 1–32 元、数组/C 数组、空表、重复键、透明查询、自定义 Hash/Equal（包括类类型标记）、token、NTTP、owning `std::string`、move-only value、长字符串按字节翻转的哈希与比较、随机 rank 双射、两种 rank 布局。
+[CI](.github/workflows/ci.yml) 在 Ubuntu（GCC 14 与 Clang 18）和 Windows（MSVC）运行测试、demo 与基准烟测。测试覆盖 constexpr/运行时查询、1–32 元花括号构造、数组/C 数组、空表、重复键、透明查询、自定义 Hash/Equal、token、NTTP、owning `std::string`、move-only value、长字符串逐字节哈希/比较，以及**布局不变量：每个键唯一落槽、槽位全覆盖、bucket word 编码正确**。还验证常量哈希/碰撞哈希的诊断。
 
-本地快速迭代可用 `xmake.lua`：先执行 `xmake f -p mingw --sdk=F:/msys2/ucrt64 -m release -y`，再 `xmake build tessera_tests && xmake run tessera_tests`；SDK 路径由本机命令行指定，不写死在仓库里。跨平台规范入口是 CMake。大表会消耗大量常量求值预算：CMake 为测试显式放宽 GCC `-fconstexpr-ops-limit` / Clang `-fconstexpr-steps` / MSVC `/constexpr:steps`，不要把太多 N 塞进一个翻译单元。需要可移植的自定义 Hash 时，确保它对所有查询类型一致且 `constexpr`；`std::hash` 标准上不保证常量求值。
+本地快速迭代可用 `xmake.lua`（SDK 路径用命令行指定，不写死）。完整构建契约以 CMake 为准。
 
-## 取舍与相关工作
+## 设计取舍与相关工作
 
-- 只保留静态只读表、两种策略 `Hash`/`Equal` 与一种固定组宽/负载；不引入动态扩容、有序索引、第二套 `index` 类型或运行时配置面。
-- [static_maps: consteval std::map and std::unordered_map](https://arxiv.org/abs/2602.22506)（Myhal & Serang）用两级 FKS 完美哈希和可窄化字段，部分变体把 value 直接放表里省掉一层 rank 访问，但多个变体不存原始 Key，缺键可能返回别的键的 value。Tessera 始终保留 Key 并验证相等；直接 value 表可能值得作为单独、明确标注安全边界的实验，不能拿正确性换吞吐。其随机种子和机器特定参数也不如这里的确定性布局易复现。
-- [frozen](https://github.com/serge-sans-paille/frozen) 提供编译期不可变容器与透明查找；[Abseil Swiss Tables](https://abseil.io/about/design/swisstables) 和 [ankerl::unordered_dense](https://github.com/martinus/unordered_dense) 提供分组控制字节/指纹与抗碰撞设计。本库不采用动态表的 tombstone、rehash 和分配器。
-- C++26 P3372R3 让更多标准容器 constexpr，但仍要求自定义 constexpr Hash；`std::hash` 不在此列。本库固定容量内联存储，也不依赖尚未稳定的 persistent constexpr allocation。更多完美哈希设计见 [Modern Minimal Perfect Hashing: A Survey](https://arxiv.org/abs/2506.06536)。
+- 只保留静态只读表、`Hash`/`Equal` 两种策略与单一固定布局；不引入动态扩容、有序索引、第二套 index 类型或运行时配置面。
+- 求解器属于 CHD（Hash, Displace, and Compress）族：桶 + 循环位移，按桶大小降序放置，最终得到无需探测的槽位；但没有 CHD 的 rank 位向量，也不使用二次位移或压缩 pilot 表。与 [PTHash](https://arxiv.org/abs/2102.11686)、[Frozen](https://github.com/serge-sans-paille/frozen)、[Rust phf](https://github.com/rust-phf/rust-phf)、[PtrHash](https://arxiv.org/abs/2502.15539) 同属静态完美哈希谱系；当前实现优先单次查询的延迟。
+- [static_maps: consteval std::map and std::unordered_map](https://arxiv.org/abs/2602.22506) 用两级 FKS 完美哈希与可窄化字段；其不存 Key 的变体可能在缺键时返回另一个键的 value。Tessera 始终保留 Key 并验证相等，没有拿正确性换吞吐。
+- 没有采用动态表的 tombstone、rehash 和 allocator；表可作 `constexpr` 对象，也可由编译器放到只读段。更多完美哈希设计见 [Modern Minimal Perfect Hashing: A Survey](https://arxiv.org/abs/2506.06536)。
 
 MIT License，见 [LICENSE](LICENSE)。

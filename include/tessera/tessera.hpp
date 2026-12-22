@@ -1,13 +1,12 @@
 #ifndef TESSERA_TESSERA_HPP
 #define TESSERA_TESSERA_HPP
 
-// A constexpr, read-only table with compile-time perfect hashing.
-//
-// The one table implementation is a grouped fingerprint table inspired by
-// ankerl::unordered_dense: a 16-lane byte-fingerprint group, SIMD matching on
-// SSE2, and a dense rank per occupied lane.  Construction probes groups at
-// compile time; lookup hashes, matches a few fingerprints, checks Equal, then
-// indexes the stored entries.  See README.md for the design and API contract.
+// A constexpr, read-only minimal-perfect-hash map built entirely in constant
+// evaluation.  A compile-time solver searches seeds and bucket displacements
+// until every key owns one distinct slot.  The data member is only that
+// solved layout: lookup hashes once, resolves bucket -> displacement -> slot,
+// loads the entry at that slot and verifies the complete key.  There is no
+// probing loop and no auxiliary rank/index array.  See README.md for details.
 
 #include <algorithm>
 #include <array>
@@ -24,13 +23,6 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#define TESSERA_DETAIL_HAS_SSE2 1
-#include <emmintrin.h>
-#else
-#define TESSERA_DETAIL_HAS_SSE2 0
-#endif
 
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
@@ -180,8 +172,8 @@ constexpr std::uint64_t xxh_merge(std::uint64_t acc, std::uint64_t value) noexce
     return acc * xxh_prime1 + xxh_prime4;
 }
 
-// Hashing a variable-length key is on the lookup critical path: the group
-// number is not known until the complete key has been mixed.  The XXH64 path
+// Hashing a variable-length key is on the lookup critical path: neither the
+// bucket nor the base lane is known until the complete key has been mixed.  The XXH64 path
 // below is cheap per byte on long inputs, but its lanes and its tail are a
 // chain of dependent 64-bit multiplies.  A 26..82 byte key only repeats that
 // chain a handful of times, so latency, not throughput, dominates here.
@@ -321,14 +313,15 @@ constexpr std::uint64_t hash_bytes_over16(std::string_view text) noexcept {
 
 // Returns the same value for std::string and std::string_view keys, so
 // heterogeneous lookup keeps working.  The table uses the returned 64 bits
-// for its group and fingerprint.
+// for its seeded split and Bloom bit.
 //
 // Strings of at most 16 bytes are the common case for keys such as route or
-// status names.  They need neither the stripe loop nor an out-of-line call:
-// first and last word cover every byte (possibly overlapping).  Two MUM
-// steps with independent secrets bind the two words together and add the
-// length.  A shared, symmetric finalizer would lose any bit pattern that
-// both overlapping words contain; xoring the same constant into both also
+// status names.  They need neither the stripe loop nor an out-of-line call.
+// Exactly 16 bytes have two non-overlapping words, so one two-operand MUM
+// covers every byte and the table's seeded multiply follows.  Other short
+// strings use overlapping first/last words with two MUM steps and a length
+// salt.  A shared, symmetric finalizer would lose any bit pattern that both
+// overlapping words contain; xoring the same constant into both also
 // cancels.  The two-operand MUM shape follows ankerl::unordered_dense's
 // short-key path.  Medium strings use independent blocks and very long ones
 // the streaming XXH64 path.  Public
@@ -344,6 +337,15 @@ inline
 constexpr std::uint64_t hash_bytes(std::string_view text) noexcept {
     const std::size_t size = text.size();
     if (size > 16) return hash_bytes_over16(text);
+    constexpr std::uint64_t seed = 0xa0761d6478bd642fULL;
+    constexpr std::uint64_t secret = 0xe7037ed1a0b428dbULL;
+    if (size == 16) {
+        // Exactly two independent 64-bit words cover the key.  One 128-bit
+        // MUM mixes all sixteen bytes; the per-table odd seed multiplier
+        // supplies the following full-width mixing step.
+        return mum_pair(load_le64(text, 0) ^ secret,
+                        load_le64(text, 8) ^ seed);
+    }
     std::uint64_t first = 0;
     std::uint64_t last = 0;
     if (size >= 8) {
@@ -358,8 +360,6 @@ constexpr std::uint64_t hash_bytes(std::string_view text) noexcept {
         };
         first = byte(0) | (byte(size / 2) << 8) | (byte(size - 1) << 16);
     }
-    constexpr std::uint64_t seed = 0xa0761d6478bd642fULL;
-    constexpr std::uint64_t secret = 0xe7037ed1a0b428dbULL;
     return mum_pair(secret ^ static_cast<std::uint64_t>(size),
                     mum_pair(first ^ secret, last ^ seed));
 }
@@ -386,6 +386,10 @@ struct default_hash {
 template <class T>
     requires std::integral<T>
 struct default_hash<T> {
+    // The table's seeded 64-bit multiplier mixes the raw integral value and
+    // feeds both the bucket and base lanes; another full-width finalizer in
+    // table_hash would be a second multiply on every integer lookup.
+    static constexpr bool is_avalanching = true;
     constexpr std::uint64_t operator()(T value) const noexcept {
         static_assert(sizeof(T) <= sizeof(std::uint64_t));
         return static_cast<std::uint64_t>(value);
@@ -395,6 +399,7 @@ struct default_hash<T> {
 template <class E>
     requires std::is_enum_v<E>
 struct default_hash<E> {
+    static constexpr bool is_avalanching = true;
     constexpr std::uint64_t operator()(E value) const noexcept {
         return default_hash<std::underlying_type_t<E>>{}(static_cast<std::underlying_type_t<E>>(value));
     }
@@ -468,7 +473,18 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool equal_to_query(const Key& key, const 
         const std::string_view rhs = query;
         const std::size_t size = lhs.size();
         if (size != rhs.size()) return false;
-        if (size > 16) return std::memcmp(lhs.data(), rhs.data(), size) == 0;
+        if (size > 16) {
+            // std::memcmp is not a constexpr library function on all C++23
+            // standard libraries (notably libstdc++ used by Clang 18).
+            // Keep the fast C call at runtime, but never evaluate it while
+            // building or querying a constexpr map.
+            if (std::is_constant_evaluated()) {
+                for (std::size_t i = 0; i < size; ++i)
+                    if (lhs[i] != rhs[i]) return false;
+                return true;
+            }
+            return std::memcmp(lhs.data(), rhs.data(), size) == 0;
+        }
         if (size >= 8) {
             if (load_le64(lhs, 0) != load_le64(rhs, 0)) return false;
             return size == 8 || load_le64(lhs, size - 8) == load_le64(rhs, size - 8);
@@ -490,65 +506,19 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool equal_to_query(const Key& key, const 
 
 namespace detail {
 
-// A Swiss-table-style group.  The direct layout stores a 16/32-bit dense
-// rank per lane and stays within one cache line for small tables.  The
-// compact layout instead stores the dense rank of the group first entry and
-// one-byte local offsets.  Entries are assigned in group/lane order, so a
-// compact lane rank is base + local_ranks[lane] and its offset never
-// exceeds group_width - 1.  Group width, load, and SIMD width are
-// implementation choices, not per-table options.
-inline constexpr std::size_t group_width = 16;
-
-template <class Index>
-struct group_storage {
-    std::array<std::uint8_t, group_width> fingerprints{};
-    std::array<Index, group_width> entry_indices{};
-    friend constexpr bool operator==(const group_storage&, const group_storage&) = default;
-};
-
-template <class Index>
-struct compact_group_storage {
-    std::array<std::uint8_t, group_width> fingerprints{};
-    std::array<std::uint8_t, group_width> local_ranks{};
-    Index base{};
-    friend constexpr bool operator==(const compact_group_storage&, const compact_group_storage&) = default;
-};
-
-// Target load 4/5, rounded up to whole groups and then to a power of two.
-// Power-of-two group counts make triangular probing a permutation of groups.
-// Below this size the direct layout measured faster for L1-resident tables;
-// at and above it the smaller metadata wins on mixed key shapes.  This is a
-// representation choice, not a public policy knobs: both have the same API.
-inline constexpr std::size_t compact_rank_min_entries = 4096;
-
-constexpr std::size_t group_count_for(std::size_t n) noexcept {
-    if (n == 0) return 1;
-    const std::uint64_t product = static_cast<std::uint64_t>(n) * 5;
-    const std::uint64_t wanted = product / 4 + (product % 4 != 0);
-    const std::uint64_t required = wanted / group_width + (wanted % group_width != 0);
-    if (required > (std::uint64_t{1} << 62)) return 0;
-    if (required <= 1) return 1;
-    return static_cast<std::size_t>(std::bit_ceil(required));
-}
-
-template <std::size_t N>
-struct layout_types {
-    static constexpr std::size_t group_size = group_width;
-    static constexpr std::size_t group_count = group_count_for(N);
-    using slot_index_type = std::conditional_t<(N <= 65535), std::uint16_t, std::uint32_t>;
-    static constexpr bool compact_ranks = (N >= compact_rank_min_entries);
-    using group_type = std::conditional_t<compact_ranks, compact_group_storage<slot_index_type>,
-                                         group_storage<slot_index_type>>;
-};
-
-template <std::size_t N>
-struct layout_state {
-    using types = layout_types<N>;
-    using slot_index_type = typename types::slot_index_type;
-    using group_type = typename types::group_type;
-    std::array<group_type, types::group_count> groups{};
-    std::array<std::uint32_t, N> ranked_sources{};
-};
+// --------------------------------------------------------------------------
+// A compile-time perfect-hash solver.
+//
+// The map that follows is only the compiled result of this search.  A
+// single odd-multiplier split of the user's 64-bit hash selects (bucket, base);
+// every bucket receives one cyclic displacement such that all of its keys
+// land in distinct slots of an N-slot table.  Buckets are placed largest
+// first.  Singleton buckets ask a successor disjoint-set structure for the
+// next free slot instead of linearly trying every displacement; this removes
+// the quadratic tail from the compile-time search while keeping exactly the
+// same first-fit displacement.  Seeded attempts are retried until a layout
+// exists.  Nothing in this search remains at run time.
+// --------------------------------------------------------------------------
 
 template <class Hash>
 inline constexpr bool hash_is_avalanching_v = []() constexpr {
@@ -563,7 +533,7 @@ inline constexpr bool hash_is_avalanching_v = []() constexpr {
 }();
 
 // XOR of the low and high halves of a 64x64 -> 128-bit product.  A single
-// multiply-and-fold is enough to spread integer identities over buckets.
+// multiply-and-fold spreads integer identities over the full 64-bit range.
 constexpr std::uint64_t mum_mix(std::uint64_t value,
                                 std::uint64_t constant = 0x9e3779b97f4a7c15ULL) noexcept {
     return mum_pair(value, constant);
@@ -589,139 +559,321 @@ constexpr std::uint64_t table_hash(const Query& query)
     }
 }
 
-constexpr std::uint8_t fingerprint_of(std::uint64_t hash) noexcept {
-    const std::uint8_t fingerprint = static_cast<std::uint8_t>(hash);
-    return fingerprint == 0 ? std::uint8_t{8} : fingerprint;
+inline constexpr std::size_t perfect_bucket_count(std::size_t n) noexcept {
+    // One bucket per entry keeps the average bucket tiny (the largest is
+    // usually 5-6 at N=16384), so base-collision-free seeds and displacement
+    // search are cheap.
+    return n;
 }
 
-constexpr std::size_t home_group(std::uint64_t hash, std::size_t group_count,
-                                 unsigned group_bits) noexcept {
-    return static_cast<std::size_t>(hash >> ((64 - group_bits) & 63)) & (group_count - 1);
-}
+// Each bucket stores one packed word:
+//   bits [0, displacement_bits)        cyclic displacement
+//   bits [displacement_bits, ...]       a small Bloom mask of its keys' fingerprints
+// The mask is zero for an empty bucket and is the OR of one hash-derived bit
+// per bucket member otherwise.  A lookup tests its own bit before touching
+// the entries array: even multi-key buckets reject most absent keys without
+// the random, cache-missing entry load.  A false positive is harmless; the
+// complete key comparison still decides.  Words are uint32_t through N=65536
+// (16-bit mask) and uint64_t above that (32-bit mask).
+template <std::size_t N>
+struct bucket_word_layout {
+    static constexpr std::size_t displacement_bits =
+        N <= 1 ? 0 : static_cast<std::size_t>(std::bit_width(N - 1));
+    static constexpr std::size_t bloom_bits = displacement_bits <= 16 ? 4 : 5;
+    static constexpr std::size_t mask_bits = std::size_t{1} << bloom_bits;
+    static constexpr std::size_t word_bits =
+        displacement_bits + mask_bits <= 32 ? 32 : 64;
+    using type = std::conditional_t<word_bits == 32, std::uint32_t, std::uint64_t>;
 
-// Broadcast one byte to all lanes.  The lookup table removes three dependent
-// unpack/shuffle instructions from the integer hot path.
-inline constexpr std::array<std::uint32_t, 256> repeated_byte_words = []() constexpr {
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t byte = 0; byte < 256; ++byte) {
-        table[byte] = byte * 0x01010101U;
+    static constexpr std::uint64_t displacement_mask =
+        (std::uint64_t{1} << displacement_bits) - 1;
+    static constexpr std::uint64_t mask_field_mask =
+        (std::uint64_t{1} << mask_bits) - 1;
+
+    static constexpr std::uint64_t bloom_bit(std::uint64_t hash) noexcept {
+        return std::uint64_t{1} <<
+               ((hash >> (64 - bloom_bits)) & (mask_bits - 1));
     }
-    return table;
-}();
+};
 
-// Word-at-a-time byte equality for constant evaluation.  Each zero byte
-// becomes a high bit; multiply-packing turns the eight high bits into a mask.
-constexpr std::uint64_t matching_byte_mask(std::uint64_t word, std::uint64_t repeated) noexcept {
-    constexpr std::uint64_t low_bits = 0x0101010101010101ULL;
-    constexpr std::uint64_t high_bits = 0x8080808080808080ULL;
-    const std::uint64_t differing = word ^ repeated;
-    // Unlike the classic borrow-based zero-byte test, this mask is exact: 0x01
-    // following a zero byte must not look empty when checking available lanes.
-    const std::uint64_t carries = (differing & 0x7f7f7f7f7f7f7f7fULL) + 0x7f7f7f7f7f7f7f7fULL;
-    const std::uint64_t equal_high = ~(carries | differing) & high_bits;
-    return (((equal_high >> 7) & low_bits) * 0x0102040810204080ULL) >> 56;
-}
+// One odd 64-bit seed multiplier does all of the table-specific mixing.  Its
+// high 32-bit half selects the bucket and its low 32-bit half supplies the
+// base lane.  Both reduce to [0, N) by a power-of-two shift when possible, or
+// by fast range (floor(x * N / 2^32)) otherwise.  Changing the odd multiplier
+// changes both partitions; the compile-time seed search relies on that.
+struct split_hash {
+    std::uint32_t bucket;
+    std::uint32_t base;
+};
 
-constexpr std::uint64_t matching_lanes(const std::array<std::uint8_t, group_width>& fingerprints,
-                                       std::uint8_t wanted) noexcept {
-#if TESSERA_DETAIL_HAS_SSE2
-    if (!std::is_constant_evaluated()) {
-        const __m128i bytes = _mm_loadu_si128(
-            reinterpret_cast<const __m128i*>(fingerprints.data()));
-        const __m128i targets = _mm_set1_epi32(
-            static_cast<int>(repeated_byte_words[wanted]));
-        return static_cast<std::uint64_t>(
-            static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(bytes, targets))));
-    }
-#endif
-    // During constant evaluation no SSE intrinsic is usable.  SWAR evaluates
-    // eight lane comparisons at a time instead of looping over all sixteen.
-    if constexpr (std::endian::native == std::endian::little) {
-        const auto words = std::bit_cast<std::array<std::uint64_t, 2>>(fingerprints);
-        const std::uint64_t repeated = static_cast<std::uint64_t>(wanted) * 0x0101010101010101ULL;
-        return matching_byte_mask(words[0], repeated) |
-               (matching_byte_mask(words[1], repeated) << 8);
+template <std::size_t N>
+constexpr std::uint32_t reduce_to_range(std::uint32_t value) noexcept {
+    if constexpr (N <= 1) {
+        return 0;
+    } else if constexpr ((N & (N - 1)) == 0) {
+        return value >> (32 - std::countr_zero(static_cast<std::uint32_t>(N)));
     } else {
-        std::uint64_t mask = 0;
-        for (std::size_t lane = 0; lane < group_width; ++lane) {
-            if (fingerprints[lane] == wanted) mask |= std::uint64_t{1} << lane;
+        return static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(value) * N) >> 32);
+    }
+}
+
+template <std::size_t N>
+constexpr split_hash split_table_hash(std::uint64_t hash, std::uint64_t seed) noexcept {
+    const std::uint64_t mixed = hash * seed;
+    return {reduce_to_range<N>(static_cast<std::uint32_t>(mixed >> 32)),
+            reduce_to_range<N>(static_cast<std::uint32_t>(mixed))};
+}
+
+inline constexpr std::uint32_t max_seed_attempts = 256;
+
+constexpr std::uint64_t seed_for_attempt(std::uint32_t attempt) noexcept {
+    return mix64(0x243f6a8885a308d3ULL +
+                 static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) | 1ULL;
+}
+
+// Successor with path compression, over the free sites [0, N].  site N is the
+// "none left" sentinel.  Used only by the compile-time layout solver.
+template <std::size_t N>
+constexpr std::uint32_t next_free_slot(std::array<std::uint32_t, N + 1>& parent,
+                                       std::uint32_t site) noexcept {
+    std::uint32_t root = site;
+    while (parent[root] != root) root = parent[root];
+    while (parent[site] != site) {
+        const std::uint32_t next = parent[site];
+        parent[site] = root;
+        site = next;
+    }
+    return root;
+}
+
+template <std::size_t N>
+struct layout_state {
+    using word_type = typename bucket_word_layout<N>::type;
+    static constexpr std::size_t bucket_count = perfect_bucket_count(N);
+    std::array<word_type, bucket_count> bucket_words{};
+    std::array<std::uint32_t, N> ranked_sources{};
+    std::uint64_t seed = 0;
+};
+
+// A repeated 64-bit hash cannot be repaired by any seed.  Distinguish true
+// duplicate keys (the public uniqueness error) from two distinct keys that
+// happen to share a hash (the caller needs a stronger Hash).
+template <class Key, class Equal, std::size_t N, class KeyAt>
+constexpr void reject_duplicate_hashes(const std::array<std::uint64_t, N>& hashes,
+                                       KeyAt key_at) {
+    std::array<std::uint32_t, N> indices{};
+    for (std::size_t i = 0; i < N; ++i) indices[i] = static_cast<std::uint32_t>(i);
+    std::sort(indices.begin(), indices.end(), [&hashes](std::uint32_t a, std::uint32_t b) {
+        return hashes[a] < hashes[b] || (hashes[a] == hashes[b] && a < b);
+    });
+    for (std::size_t p = 0; p < N;) {
+        std::size_t q = p + 1;
+        while (q < N && hashes[indices[q]] == hashes[indices[p]]) ++q;
+        if (q - p > 1) {
+            for (std::size_t a = p; a < q; ++a) {
+                for (std::size_t b = a + 1; b < q; ++b) {
+                    if (std::invoke(Equal{}, key_at(indices[a]), key_at(indices[b]))) {
+                        throw construction_error{"tessera: keys must be unique (duplicate key)"};
+                    }
+                }
+            }
+            throw construction_error{
+                "tessera: two keys share the same 64-bit hash; use a stronger Hash"};
         }
-        return mask;
+        p = q;
     }
 }
 
 template <class Key, std::size_t N, class Hash, class Equal, class KeyAt>
 constexpr layout_state<N> build_layout(KeyAt key_at) {
     using layout_type = layout_state<N>;
-    using types = layout_types<N>;
-    using group_type = typename types::group_type;
-    using slot_index_type = typename types::slot_index_type;
-    constexpr std::size_t group_count = types::group_count;
-    constexpr unsigned group_bits =
-        group_count <= 1 ? 0U : static_cast<unsigned>(std::countr_zero(group_count));
-    constexpr bool compact_ranks = types::compact_ranks;
-    static_assert(group_count <= (std::size_t{1} << 56));
     layout_type layout{};
-    // Insertion needs the original source index for duplicate checks.  Even
-    // the compact layout needs a wider temporary during construction.
-    using source_by_lane_type = std::array<slot_index_type, group_width>;
-    std::array<source_by_lane_type, group_count> source_by_lane{};
-    for (std::size_t i = 0; i < N; ++i) {
-        const std::uint64_t hash = table_hash<Hash, Key>(key_at(i));
-        const std::uint8_t fingerprint = fingerprint_of(hash);
-        std::size_t group = home_group(hash, group_count, group_bits);
-        std::size_t delta = 0;
-        bool placed = false;
-        for (std::size_t visited = 0; visited < group_count; ++visited) {
-            group_type& storage = layout.groups[group];
-            std::uint64_t same = matching_lanes(storage.fingerprints, fingerprint);
-            while (same != 0) {
-                const unsigned lane = static_cast<unsigned>(std::countr_zero(same));
-                const std::size_t source =
-                    static_cast<std::size_t>(source_by_lane[group][lane]);
-                if (std::invoke(Equal{}, key_at(source), key_at(i))) {
-                    throw construction_error{"tessera: keys must be unique (duplicate key)"};
+    if constexpr (N == 0) {
+        return layout;
+    } else {
+        static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
+        static_assert(std::is_empty_v<Hash> && std::default_initializable<Hash>);
+        static_assert(std::is_empty_v<Equal> && std::default_initializable<Equal>);
+        static_assert(perfect_bucket_count(N) == N);
+
+        std::array<std::uint64_t, N> hashes{};
+        for (std::size_t i = 0; i < N; ++i) {
+            hashes[i] = table_hash<Hash, Key>(key_at(i));
+        }
+
+        std::array<std::uint32_t, N> bucket_of_key{};
+        std::array<std::uint32_t, N> base_of_key{};
+        std::array<std::uint32_t, N> counts{};
+        std::array<std::uint32_t, N + 1> bucket_starts{};
+        std::array<std::uint32_t, N> bucket_members{};
+        std::array<std::uint32_t, N + 1> size_histogram{};
+        std::array<std::uint32_t, N + 1> size_offsets{};
+        std::array<std::uint32_t, N + 1> size_cursor{};
+        std::array<std::uint32_t, N> bucket_order{};
+        std::array<std::uint32_t, N> owner{};  // slot -> source index + 1, zero = empty
+        std::array<std::uint32_t, N + 1> parent{};
+        std::array<std::uint32_t, N> trial_slots{};
+
+        for (std::uint32_t attempt = 0; attempt < max_seed_attempts; ++attempt) {
+            if (attempt == 1) reject_duplicate_hashes<Key, Equal>(hashes, key_at);
+
+            const std::uint64_t seed = seed_for_attempt(attempt);
+            counts.fill(0);
+            for (std::size_t i = 0; i < N; ++i) {
+                const split_hash split = split_table_hash<N>(hashes[i], seed);
+                bucket_of_key[i] = split.bucket;
+                base_of_key[i] = split.base;
+                ++counts[split.bucket];
+            }
+
+            // Counting-sort the keys by bucket so each bucket is contiguous.
+            bucket_starts[0] = 0;
+            for (std::size_t b = 0; b < N; ++b) {
+                bucket_starts[b + 1] = bucket_starts[b] + counts[b];
+            }
+            std::copy(bucket_starts.begin(), bucket_starts.end() - 1, size_cursor.begin());
+            for (std::size_t i = 0; i < N; ++i) {
+                bucket_members[size_cursor[bucket_of_key[i]]++] = static_cast<std::uint32_t>(i);
+            }
+
+            // No displacement can separate two keys whose base lanes coincide.
+            // Reject such a seed before doing any placement work.
+            bool bases_distinct = true;
+            for (std::size_t b = 0; b < N && bases_distinct; ++b) {
+                for (std::uint32_t p = bucket_starts[b];
+                     p < bucket_starts[b + 1] && bases_distinct; ++p) {
+                    for (std::uint32_t q = p + 1; q < bucket_starts[b + 1]; ++q) {
+                        if (base_of_key[bucket_members[p]] == base_of_key[bucket_members[q]]) {
+                            bases_distinct = false;
+                            break;
+                        }
+                    }
                 }
-                same &= same - 1;
             }
-            const std::uint64_t empties = matching_lanes(storage.fingerprints, 0);
-            if (empties != 0) {
-                const unsigned lane = static_cast<unsigned>(std::countr_zero(empties));
-                storage.fingerprints[lane] = fingerprint;
-                source_by_lane[group][lane] = static_cast<slot_index_type>(i);
-                placed = true;
-                break;
+            if (!bases_distinct) continue;
+
+            // Largest buckets first: the classic CHD ordering.  Counting sort
+            // avoids an O(N log N) comparison sort in every seed attempt.
+            size_histogram.fill(0);
+            for (std::size_t b = 0; b < N; ++b) ++size_histogram[counts[b]];
+            std::uint32_t nonempty = 0;
+            for (std::uint32_t size = static_cast<std::uint32_t>(N); size != 0; --size) {
+                size_offsets[size] = nonempty;
+                nonempty += size_histogram[size];
             }
-            ++delta;
-            group = (group + delta) & (group_count - 1);
+            std::copy(size_offsets.begin(), size_offsets.end(), size_cursor.begin());
+            for (std::size_t b = 0; b < N; ++b) {
+                const std::uint32_t size = counts[b];
+                if (size != 0) {
+                    bucket_order[size_cursor[size]++] = static_cast<std::uint32_t>(b);
+                }
+            }
+
+            owner.fill(0);
+            for (std::size_t i = 0; i <= N; ++i) parent[i] = static_cast<std::uint32_t>(i);
+
+            bool placed_all = true;
+            for (std::uint32_t oi = 0; oi < nonempty; ++oi) {
+                const std::uint32_t bucket = bucket_order[oi];
+                const std::uint32_t bucket_size = counts[bucket];
+
+                if (bucket_size == 1) {
+                    // Any free slot is a valid displacement for a singleton.
+                    // Its first-fit cyclic displacement is found through the
+                    // successor structure in almost constant time, instead of
+                    // scanning a long full tail of the table for each bucket.
+                    const std::uint32_t source = bucket_members[bucket_starts[bucket]];
+                    const std::uint32_t base = base_of_key[source];
+                    std::uint32_t slot = next_free_slot<N>(parent, base);
+                    if (slot == N) slot = next_free_slot<N>(parent, 0);
+                    if (slot == N) {
+                        placed_all = false;
+                        break;
+                    }
+                    const std::uint32_t displacement =
+                        slot >= base ? slot - base : slot + static_cast<std::uint32_t>(N) - base;
+                    layout.bucket_words[bucket] =
+                        static_cast<typename layout_type::word_type>(displacement);
+                    owner[slot] = source + 1;
+                    parent[slot] = next_free_slot<N>(parent, slot + 1);
+                    continue;
+                }
+
+                bool placed = false;
+                for (std::uint32_t displacement = 0; displacement < N; ++displacement) {
+                    bool fits = true;
+                    for (std::uint32_t j = 0; j < bucket_size; ++j) {
+                        const std::uint32_t source =
+                            bucket_members[bucket_starts[bucket] + j];
+                        std::uint64_t slot64 =
+                            static_cast<std::uint64_t>(base_of_key[source]) + displacement;
+                        if (slot64 >= N) slot64 -= N;
+                        const std::uint32_t slot = static_cast<std::uint32_t>(slot64);
+                        if (owner[slot] != 0) {
+                            fits = false;
+                            break;
+                        }
+                        for (std::uint32_t t = 0; t < j; ++t) {
+                            if (trial_slots[t] == slot) {
+                                fits = false;
+                                break;
+                            }
+                        }
+                        if (!fits) break;
+                        trial_slots[j] = slot;
+                    }
+                    if (!fits) continue;
+
+                    for (std::uint32_t j = 0; j < bucket_size; ++j) {
+                        const std::uint32_t slot = trial_slots[j];
+                        owner[slot] = bucket_members[bucket_starts[bucket] + j] + 1;
+                        parent[slot] = next_free_slot<N>(parent, slot + 1);
+                    }
+                    layout.bucket_words[bucket] =
+                        static_cast<typename layout_type::word_type>(displacement);
+                    placed = true;
+                    break;
+                }
+                if (!placed) {
+                    placed_all = false;
+                    break;
+                }
+            }
+
+            if (placed_all) {
+                using word_layout = bucket_word_layout<N>;
+                for (std::size_t bucket = 0; bucket < N; ++bucket) {
+                    if (counts[bucket] == 0) {
+                        layout.bucket_words[bucket] = 0;
+                        continue;
+                    }
+                    const std::uint64_t displacement = layout.bucket_words[bucket];
+                    std::uint64_t mask = 0;
+                    for (std::uint32_t j = bucket_starts[bucket];
+                         j < bucket_starts[bucket + 1]; ++j) {
+                        mask |= word_layout::bloom_bit(hashes[bucket_members[j]]);
+                    }
+                    layout.bucket_words[bucket] =
+                        static_cast<typename layout_type::word_type>(
+                            displacement | (mask << word_layout::displacement_bits));
+                }
+                for (std::size_t slot = 0; slot < N; ++slot) {
+                    layout.ranked_sources[slot] = owner[slot] - 1;
+                }
+                layout.seed = seed;
+                return layout;
+            }
         }
-        if (!placed) {
-            throw construction_error{"tessera: table has no free slot; check the hash quality and N"};
-        }
+        throw construction_error{
+            "tessera: could not build a perfect hash; use a stronger Hash or raise the constexpr limits"};
     }
-    std::uint32_t next_rank = 0;
-    for (std::size_t group = 0; group < group_count; ++group) {
-        auto& storage = layout.groups[group];
-        if constexpr (compact_ranks)
-            storage.base = static_cast<slot_index_type>(next_rank);
-        for (std::size_t lane = 0; lane < group_width; ++lane) {
-            if (storage.fingerprints[lane] == 0) continue;
-            layout.ranked_sources[next_rank] = source_by_lane[group][lane];
-            if constexpr (compact_ranks)
-                storage.local_ranks[lane] = static_cast<std::uint8_t>(
-                    next_rank - static_cast<std::uint32_t>(storage.base));
-            else
-                storage.entry_indices[lane] = static_cast<slot_index_type>(next_rank);
-            ++next_rank;
-        }
-    }
-    return layout;
 }
 
 } // namespace detail
 
 
-/// An immutable, compile-time-built hash map with STL-like lookup.
+/// An immutable, compile-time-built minimal-perfect-hash map with STL-like lookup.
 ///
 /// N is the exact number of entries.  Keys are unique, Hash and Equal are
 /// stateless policies, and lookup never allocates or modifies the map.  The
@@ -731,16 +883,9 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
 template <class Key, class Value, std::size_t N, class Hash = detail::default_hash<Key>,
           class Equal = std::equal_to<>>
 class map {
-    static_assert(N <= (std::numeric_limits<std::uint32_t>::max)());
-    using types = detail::layout_types<N>;
-    static_assert(types::group_count != 0);
-    static_assert(types::group_count <= (std::size_t{1} << 56));
+    static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
 
-    static constexpr std::size_t group_size_ = types::group_size;
-    static constexpr std::size_t group_count_ = types::group_count;
-    static constexpr std::size_t slot_count_ = group_count_ * group_size_;
-    static constexpr unsigned group_bits_ =
-        group_count_ <= 1 ? 0U : static_cast<unsigned>(std::countr_zero(group_count_));
+    static constexpr std::size_t bucket_count_ = detail::perfect_bucket_count(N);
 
     template <class Query>
         requires detail::queryable<Hash, Equal, Key, Query>
@@ -757,7 +902,7 @@ public:
     using const_iterator = typename std::array<value_type, N>::const_iterator;
     using iterator = const_iterator;
     using const_reference = const value_type&;
-    using group_type = typename types::group_type;
+    using bucket_word_type = typename detail::bucket_word_layout<N>::type;
 
     // Opaque, map-specific table hash.  It deliberately has no public
     // constructor from an integer, so a raw hash cannot be mistaken for a
@@ -774,22 +919,32 @@ public:
     };
 
     // Public to keep the type structural for template<auto Map> parameters.
+    // entries_ is stored in perfect-hash slot order: entries_[slot] is the
+    // unique key whose lookup slot is slot.  bucket_words_ is one packed
+    // (displacement, Bloom mask) record per bucket, and seed_ is the odd
+    // compile-time-searched multiplier.  Use make_map() rather than
+    // modifying these implementation fields.
     std::array<value_type, N> entries_;
-    std::array<group_type, group_count_> groups_;
+    std::array<bucket_word_type, bucket_count_> bucket_words_;
+    std::uint64_t seed_ = 0;
 
     constexpr map(std::array<value_type, N> entries,
-                                     std::array<group_type, group_count_> groups)
-        : entries_(std::move(entries)), groups_(std::move(groups)) {}
+                  std::array<bucket_word_type, bucket_count_> bucket_words,
+                  std::uint64_t seed) noexcept(std::is_nothrow_move_constructible_v<value_type>)
+        : entries_(std::move(entries)),
+          bucket_words_(std::move(bucket_words)),
+          seed_(seed) {}
 
     static constexpr size_type size() noexcept { return N; }
     static constexpr bool empty() noexcept { return N == 0; }
+    static constexpr size_type bucket_count() noexcept { return bucket_count_; }
     constexpr const_iterator begin() const noexcept { return entries_.begin(); }
     constexpr const_iterator end() const noexcept { return entries_.end(); }
     constexpr const_iterator begin() noexcept { return entries_.cbegin(); }
     constexpr const_iterator end() noexcept { return entries_.cend(); }
     constexpr const_iterator cbegin() const noexcept { return entries_.cbegin(); }
     constexpr const_iterator cend() const noexcept { return entries_.cend(); }
-    // Equality compares the key/value mapping, not rank order or internal
+    // Equality compares the key/value mapping, not slot order or internal
     // probing state.  It is available when Value itself is equality-comparable.
     friend constexpr bool operator==(const map& lhs, const map& rhs)
         requires requires(const Value& a, const Value& b) {
@@ -845,7 +1000,6 @@ public:
         noexcept(noexcept(find(key))) {
         return find(key) != end();
     }
-
 
     template <class Query>
         requires detail::queryable<Hash, Equal, Key, Query>
@@ -923,33 +1077,27 @@ private:
         if constexpr (N == 0) {
             return end();
         } else {
-            const std::uint8_t fingerprint = detail::fingerprint_of(hash);
-            std::size_t group = detail::home_group(hash, group_count_, group_bits_);
-            std::size_t delta = 0;
-            for (std::size_t visited = 0; visited < group_count_; ++visited) {
-                const auto& storage = groups_[group];
-                std::uint64_t candidates =
-                    detail::matching_lanes(storage.fingerprints, fingerprint);
-                while (candidates != 0) {
-                    const unsigned lane = static_cast<unsigned>(std::countr_zero(candidates));
-                    std::size_t rank;
-                    if constexpr (types::compact_ranks)
-                        rank = static_cast<std::size_t>(storage.base) +
-                               static_cast<std::size_t>(storage.local_ranks[lane]);
-                    else
-                        rank = static_cast<std::size_t>(storage.entry_indices[lane]);
-                    if (detail::equal_to_query<Equal>(entries_[rank].first, query)) {
-                        return entries_.begin() + static_cast<difference_type>(rank);
-                    }
-                    candidates &= candidates - 1;
-                }
-                if (detail::matching_lanes(storage.fingerprints, 0) != 0) {
-                    return end();
-                }
-                ++delta;
-                group = (group + delta) & (group_count_ - 1);
+            // This is the complete lookup: one table hash, one seeded
+            // multiply and two range reductions, one packed bucket-word load,
+            // one Bloom-bit filter, one cyclic add and one complete-key
+            // verification.  There is no probe loop and no second index.
+            using word_layout = detail::bucket_word_layout<N>;
+            const detail::split_hash split = detail::split_table_hash<N>(hash, seed_);
+            const std::uint64_t word = bucket_words_[split.bucket];
+            const std::uint64_t bloom =
+                (word >> word_layout::displacement_bits) & word_layout::mask_field_mask;
+            if ((bloom & word_layout::bloom_bit(hash)) == 0) {
+                return end();
             }
-            return end();
+            std::uint64_t slot =
+                static_cast<std::uint64_t>(split.base) +
+                (word & word_layout::displacement_mask);
+            if (slot >= N) slot -= N;
+            const std::size_t index = static_cast<std::size_t>(slot);
+            if (!detail::equal_to_query<Equal>(entries_[index].first, query)) {
+                return end();
+            }
+            return entries_.begin() + static_cast<difference_type>(index);
         }
     }
 
@@ -985,7 +1133,8 @@ constexpr auto build_map(std::array<std::pair<Key, Value>, N> entries) {
     auto layout = build_layout<Key, N, Hash, Equal>(
         [&entries](std::size_t i) -> const Key& { return entries[i].first; });
     auto ordered = reorder_items(entries, layout.ranked_sources, std::make_index_sequence<N>{});
-    return map<Key, Value, N, Hash, Equal>{std::move(ordered), std::move(layout.groups)};
+    return map<Key, Value, N, Hash, Equal>{
+        std::move(ordered), std::move(layout.bucket_words), layout.seed};
 }
 
 } // namespace detail
@@ -1011,7 +1160,7 @@ template <class Key, class Value, class Hash = detail::default_hash<Key>,
           class Equal = std::equal_to<>>
 constexpr auto make_map() -> map<Key, Value, 0, Hash, Equal> {
     return {std::array<std::pair<Key, Value>, 0>{},
-            std::array<typename map<Key, Value, 0, Hash, Equal>::group_type, 1>{}};
+            std::array<typename map<Key, Value, 0, Hash, Equal>::bucket_word_type, 0>{}, 0};
 }
 
 

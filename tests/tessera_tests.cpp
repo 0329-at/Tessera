@@ -70,7 +70,11 @@ inline constexpr std::array<std::pair<int, int>, 3> arr_items{{{7, 70}, {8, 80},
 inline constexpr auto arr_map = tessera::make_map(arr_items);
 static_assert(arr_map.at(8) == 80 && arr_map.find(1) == arr_map.end());
 inline constexpr auto reordered_arr_map = tessera::make_map<int, int>({9, 90}, {7, 70}, {8, 80});
-static_assert(arr_map.entries_ != reordered_arr_map.entries_);
+// The solved layout depends on the key set, not on input order: seed search,
+// placement, and the final slot array are all canonical.
+static_assert(arr_map.entries_ == reordered_arr_map.entries_);
+static_assert(arr_map.seed_ == reordered_arr_map.seed_);
+static_assert(arr_map.bucket_words_ == reordered_arr_map.bucket_words_);
 static_assert(arr_map == reordered_arr_map); // map equality, not layout equality
 inline constexpr auto changed_value_map = tessera::make_map<int, int>({7, 70}, {8, 80}, {9, 91});
 static_assert(!(arr_map == changed_value_map));
@@ -97,15 +101,13 @@ consteval auto sequence_items() {
     return items;
 }
 
-// A deliberately pathologically bad hasher still finds the first free lane.
+// A deliberately pathologically bad hasher cannot be repaired by seed search:
+// all keys share one 64-bit hash, so the builder must reject it with a useful
+// diagnostic instead of burning its whole compile-time budget.
 struct constant_hash {
     static constexpr bool is_avalanching = true;
     constexpr std::uint64_t operator()(int) const noexcept { return 42; }
 };
-inline constexpr auto all_same_group = tessera::make_map<int, int, constant_hash>(sequence_items<33>());
-static_assert(all_same_group.groups_.size() == 4 && all_same_group.groups_[0].fingerprints.size() == 16);
-static_assert(all_same_group.at(0) == 0 && all_same_group.at(32) == 320);
-static_assert(all_same_group.find(33) == all_same_group.end() && all_same_group.find(-1) == all_same_group.end());
 
 // Transparent policies whose equality is ASCII case-insensitive.  The hasher
 // does not advertise is_avalanching, so this exercises the MUM normalizer.
@@ -148,6 +150,9 @@ struct void_tagged_hash {
 };
 static_assert(tessera::detail::hash_is_avalanching_v<void_tagged_hash>);
 static_assert(!tessera::detail::hash_is_avalanching_v<folded_hash>);
+static_assert(tessera::detail::hash_is_avalanching_v<tessera::detail::default_hash<int>>);
+static_assert(tessera::detail::hash_is_avalanching_v<
+              tessera::detail::default_hash<std::uint64_t>>);
 inline constexpr auto tagged_table = tessera::make_map<std::uint64_t, int, void_tagged_hash>(
     {1, 10}, {2, 20}, {3, 30});
 static_assert(tagged_table.at(3) == 30 && tagged_table.find(4) == tagged_table.end());
@@ -167,35 +172,48 @@ consteval auto random_items() {
     return items;
 }
 inline constexpr auto random_257 = tessera::make_map(random_items<257>());
-static_assert(random_257.size() == 257 && random_257.groups_.size() == 32);
+static_assert(random_257.size() == 257 && random_257.bucket_count() == 257);
+static_assert(random_257.bucket_words_.size() == 257);
 static_assert(random_257.at(random_items<257>()[256].first) == 256);
-static_assert(sizeof(tessera::detail::layout_types<1024>::group_type) == 48);
-static_assert(sizeof(tessera::detail::layout_types<4096>::group_type) == 34);
-static_assert(sizeof(tessera::detail::layout_types<65536>::group_type) == 36);
+static_assert(sizeof(tessera::detail::bucket_word_layout<1>::type) == 4);
+static_assert(sizeof(tessera::detail::bucket_word_layout<4096>::type) == 4);
+static_assert(sizeof(tessera::detail::bucket_word_layout<65536>::type) == 4);
+static_assert(sizeof(tessera::detail::bucket_word_layout<65537>::type) == 8);
+static_assert(sizeof(tessera::detail::bucket_word_layout<(std::size_t{1} << 28) + 1>::type) == 8);
+static_assert(tessera::detail::bucket_word_layout<4096>::mask_bits == 16);
+
+// Every key must resolve to its own slot and that slot must contain exactly
+// that key/value entry.  Together with seen[] this proves the final layout is
+// a minimal perfect hash: a bijection from keys to [0, N), with no holes,
+// probing chain, rank directory, or side occupancy table.
 template <class Map>
-constexpr bool group_ranks_cover_table(const Map& table) {
+constexpr bool perfect_slots_cover_table(const Map& table) {
     std::array<bool, Map::size()> seen{};
-    for (const auto& group : table.groups_) {
-        for (std::size_t lane = 0; lane < group.fingerprints.size(); ++lane) {
-            if (group.fingerprints[lane] == 0) continue;
-            if constexpr (requires { group.local_ranks; group.base; }) {
-                const std::size_t rank = static_cast<std::size_t>(group.base) +
-                                         static_cast<std::size_t>(group.local_ranks[lane]);
-                if (rank >= table.size() || seen[rank] ||
-                    group.local_ranks[lane] >= group.fingerprints.size()) return false;
-                seen[rank] = true;
-            } else {
-                const std::size_t rank = static_cast<std::size_t>(group.entry_indices[lane]);
-                if (rank >= table.size() || seen[rank]) return false;
-                seen[rank] = true;
-            }
+    if constexpr (Map::size() != 0) {
+        for (const auto& entry : table.entries_) {
+            using word_layout = tessera::detail::bucket_word_layout<Map::size()>;
+            const std::uint64_t hash = tessera::detail::table_hash<
+                typename Map::hasher, typename Map::key_type>(entry.first);
+            const auto split = tessera::detail::split_table_hash<Map::size()>(hash, table.seed_);
+            if (split.bucket >= table.bucket_words_.size()) return false;
+            const std::uint64_t word = table.bucket_words_[split.bucket];
+            const std::uint64_t bloom =
+                (word >> word_layout::displacement_bits) & word_layout::mask_field_mask;
+            if ((bloom & word_layout::bloom_bit(hash)) == 0) return false;
+            const std::uint64_t displacement = word & word_layout::displacement_mask;
+            if (displacement >= table.size()) return false;
+            std::size_t slot = static_cast<std::size_t>(split.base) +
+                               static_cast<std::size_t>(displacement);
+            if (slot >= Map::size()) slot -= Map::size();
+            if (seen[slot] || table.entries_[slot] != entry) return false;
+            seen[slot] = true;
         }
     }
     for (bool occupied : seen) if (!occupied) return false;
     return true;
 }
-static_assert(group_ranks_cover_table(random_257));
-static_assert(group_ranks_cover_table(tessera::make_map<int, int>()));
+static_assert(perfect_slots_cover_table(random_257));
+static_assert(perfect_slots_cover_table(tessera::make_map<int, int>()));
 // Every length 0..95, including embedded zero and high-bit bytes.  A single
 // constexpr backing array gives string_views stable storage in C++23; owning
 // std::string keys are also tested at runtime, where allocation is allowed.
@@ -255,20 +273,6 @@ static_assert(!tessera::detail::equal_to_query<std::equal_to<>>("abcdefghijklmno
 static_assert(tessera::detail::equal_to_query<std::equal_to<>>("abcdefghijklmnop", "abcdefghijklmnop"sv));
 static_assert(!tessera::detail::equal_to_query<std::equal_to<>>("abcdefghijklmnop"sv, "abcdefghijklmonp"));
 
-
-// The constant-evaluation SWAR matcher must equal a lane-by-lane reference.
-constexpr bool swar_matches_reference() noexcept {
-    std::array<std::uint8_t, 16> lanes{};
-    for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i] = static_cast<std::uint8_t>((i * 53 + 7) & 0xffU);
-    lanes[0] = 0; lanes[1] = 1; lanes[2] = 0; lanes[3] = 2; lanes[4] = 0xff; lanes[5] = 1;
-    for (unsigned wanted = 0; wanted < 256; ++wanted) {
-        std::uint64_t expected = 0;
-        for (std::size_t i = 0; i < lanes.size(); ++i) if (lanes[i] == wanted) expected |= std::uint64_t{1} << i;
-        if (tessera::detail::matching_lanes(lanes, static_cast<std::uint8_t>(wanted)) != expected) return false;
-    }
-    return true;
-}
-static_assert(swar_matches_reference());
 
 // Explicitly typed braces support 1 through 32 entries via overload resolution.
 inline constexpr auto arity_1 = tessera::make_map<int, int>({0, 0});
@@ -353,20 +357,53 @@ struct move_only_value {
 
 } // namespace
 
-TEST(TesseraMap, SizeAdaptiveRankRepresentation) {
-    static_assert(!tessera::detail::layout_types<1024>::compact_ranks);
-    static_assert(tessera::detail::layout_types<4096>::compact_ranks);
+TEST(TesseraMap, CompileTimePerfectLayout) {
     const auto items = random_items<4096>();
     const auto table = tessera::make_map(items);
     EXPECT_EQ(table.size(), 4096u);
-    EXPECT_TRUE(group_ranks_cover_table(table));
+    EXPECT_EQ(table.bucket_count(), 4096u);
+    EXPECT_TRUE(perfect_slots_cover_table(table));
     for (std::size_t i = 0; i < items.size(); ++i) {
         const auto it = table.find(items[i].first);
         ASSERT_NE(it, table.end());
         EXPECT_EQ(it->second, items[i].second);
+        using word_layout = tessera::detail::bucket_word_layout<4096>;
+        const std::uint64_t hash = tessera::detail::table_hash<
+            typename decltype(table)::hasher, std::uint64_t>(items[i].first);
+        const auto split = tessera::detail::split_table_hash<4096>(hash, table.seed_);
+        const std::uint64_t word = table.bucket_words_[split.bucket];
+        std::size_t slot = static_cast<std::size_t>(split.base) +
+                           static_cast<std::size_t>(word & word_layout::displacement_mask);
+        if (slot >= table.size()) slot -= table.size();
+        EXPECT_EQ(it - table.begin(), static_cast<std::ptrdiff_t>(slot));
     }
     const auto extra = random_items<4097>();
     EXPECT_EQ(table.find(extra.back().first), table.end());
+}
+
+TEST(TesseraMap, UnusableHashAndDuplicateKeyDiagnostics) {
+    EXPECT_THROW(((void)tessera::make_map<int, int, constant_hash>(sequence_items<33>())),
+                 tessera::construction_error);
+    try {
+        (void)tessera::make_map<int, int, constant_hash>(sequence_items<33>());
+        FAIL() << "distinct keys sharing one 64-bit hash must be rejected";
+    } catch (const tessera::construction_error& e) {
+        EXPECT_NE(std::string_view{e.what()}.find("same 64-bit hash"), std::string_view::npos);
+    }
+
+    const auto duplicate_items = [] {
+        std::array<std::pair<int, int>, 3> items{};
+        items[0] = {1, 1}; items[1] = {2, 2}; items[2] = {1, 3};
+        return items;
+    }();
+    try {
+        // Duplicate keys also collide in the hash; uniqueness is the more
+        // useful diagnostic and must win over the bad-hash message.
+        (void)tessera::make_map<int, int, constant_hash>(duplicate_items);
+        FAIL() << "duplicate key accepted";
+    } catch (const tessera::construction_error& e) {
+        EXPECT_NE(std::string_view{e.what()}.find("keys must be unique"), std::string_view::npos);
+    }
 }
 
 TEST(TesseraMap, RuntimeLookupAndErrors) {
@@ -465,17 +502,19 @@ TEST(TesseraMap, LongStringsAndRandomizedRanks) {
     EXPECT_EQ(small.find(0), small.end());
     constexpr auto seventeen = tessera::make_map(random_items<17>());
     EXPECT_EQ(seventeen.size(), 17u);
-    EXPECT_EQ(seventeen.groups_.size(), 2u);
+    EXPECT_EQ(seventeen.bucket_count(), 17u);
+    EXPECT_EQ(seventeen.bucket_words_.size(), 17u);
     for (const auto& item : random_items<17>()) EXPECT_EQ(seventeen.at(item.first), item.second);
 
     auto copy = random_257;
     EXPECT_EQ(copy.entries_, random_257.entries_);
-    EXPECT_EQ(copy.groups_, random_257.groups_);
+    EXPECT_EQ(copy.bucket_words_, random_257.bucket_words_);
+    EXPECT_EQ(copy.seed_, random_257.seed_);
     EXPECT_EQ(copy, random_257);
     EXPECT_EQ(copy.at(random_items<257>()[123].first), 123u);
 }
 
-TEST(TesseraMap, MoveOnlyValuesAndRuntimeMatcher) {
+TEST(TesseraMap, MoveOnlyValues) {
     const auto moved = tessera::make_map<int, move_only_value>(
         {1, move_only_value{10}}, {2, move_only_value{20}}, {3, move_only_value{30}});
     ASSERT_NE(moved.find(2), moved.end());
@@ -489,18 +528,6 @@ TEST(TesseraMap, MoveOnlyValuesAndRuntimeMatcher) {
     EXPECT_EQ(moved_array.size(), 2u);
     EXPECT_EQ(*moved_array.at(8).value, 80);
 
-    // Exercise the SSE2 path against a scalar reference, including the
-    // zero-followed-by-one pattern that invalidates borrow-based zero masks.
-    for (unsigned round = 0; round < 32; ++round) {
-        std::array<std::uint8_t, 16> lanes{};
-        for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i] = static_cast<std::uint8_t>(splitmix64(round * 17 + i) & 0xffU);
-        lanes[0] = 0; lanes[1] = 1; lanes[2] = 0; lanes[3] = 2; lanes[4] = 0xff; lanes[5] = 1;
-        for (unsigned wanted = 0; wanted < 256; ++wanted) {
-            std::uint64_t expected = 0;
-            for (std::size_t i = 0; i < lanes.size(); ++i) if (lanes[i] == wanted) expected |= std::uint64_t{1} << i;
-            EXPECT_EQ(tessera::detail::matching_lanes(lanes, static_cast<std::uint8_t>(wanted)), expected);
-        }
-    }
 }
 
 TEST(TesseraMap, FastStringEqualityCoversEveryByte) {

@@ -455,7 +455,7 @@ void lookup_sequence(benchmark::State& state, const Table& table, const Queries&
 }
 
 // Precomputed-token lookup: hashing happens once in setup, the timed loop still
-// probes the group and verifies the full key.  Tokens are opaque and map-bound;
+// evaluates the bucket word, Bloom bit and full key.  Tokens are opaque and map-bound;
 // this is the opt-in fast path for clients that reuse the same queries.
 template <class Table, class Queries>
 void lookup_sequence_prehashed(benchmark::State& state, const Table& table, const Queries& queries) {
@@ -594,9 +594,9 @@ void report_dataset() {
 
     const auto& ct = compile_tables<Tag>{};
     const auto& tm = ct.tessera_map;
-    std::printf("  tessera        object=%zu entries=%zu metadata=%zu groups=%zu group_bytes=%zu\n",
+    std::printf("  tessera        object=%zu entries=%zu metadata=%zu buckets=%zu bucket_word_bytes=%zu\n",
                 sizeof(tm), sizeof(tm.entries_), sizeof(tm) - sizeof(tm.entries_),
-                tm.groups_.size(), sizeof(typename std::decay_t<decltype(tm)>::group_type));
+                tm.bucket_words_.size(), sizeof(typename std::decay_t<decltype(tm)>::bucket_word_type));
 #if TESSERA_SCENARIO_WITH_FROZEN
     std::printf("  frozen         object=%zu\n", sizeof(ct.frozen_map));
 #endif
