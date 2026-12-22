@@ -2,15 +2,17 @@
 
 ![CI](https://github.com/0329-at/Tessera/actions/workflows/ci.yml/badge.svg)
 
-C++23 header-only **compile-time minimal perfect hash map**。对固定键集，Tessera 在常量求值中完成种子搜索、分桶、位移求解和槽位重排；运行时只执行求解好的布局。
+English | [简体中文](README.zh-CN.md)
+
+A C++23 header-only **compile-time minimal perfect hash map**. For a fixed key set, Tessera performs seed search, bucketing, displacement solving, and slot reordering during constant evaluation. Runtime lookup only executes the solved layout:
 
 ```
-hash -> 一次 64 位种子乘法 -> bucket word -> Bloom 位 -> entries_[slot] -> 校验完整 Key
+hash -> one 64-bit seed multiply -> bucket word -> Bloom bit -> entries_[slot] -> full Key check
 ```
 
-没有探测循环、rank 辅助数组、空槽或运行时分配。命名空间为 `tessera`，容器为 `tessera::map`。
+There is no probe loop, auxiliary rank array, empty slot, or runtime allocation. The namespace is `tessera`; the container is `tessera::map`.
 
-## 快速开始
+## Quick start
 
 ```cpp
 #include <tessera/tessera.hpp>
@@ -24,7 +26,7 @@ constexpr auto http = tessera::make_map<std::string_view, int>(
 static_assert(http.at("OK"sv) == 200);
 static_assert(http.find("TEAPOT"sv) == http.end());
 
-// 重复查询可复用预哈希 token；仍会校验完整 Key。
+// Reuse a prehashed token for repeated queries; the full Key is still checked.
 constexpr auto not_found_hash = http.hash_for("NOT FOUND"sv);
 static_assert(http.at("NOT FOUND"sv, not_found_hash) == 404);
 ```
@@ -38,41 +40,41 @@ template <class Key, class Value, std::size_t N,
 class tessera::map;
 ```
 
-- `N` 是精确条目数，Key 必须唯一。只读接口：`find`、`contains`、`count`、`at`、`operator[]`。`at` 缺键抛 `tessera::out_of_range`；`operator[]` 要求键存在，否则未定义行为。
-- `size()`、`empty()` 为常量表达式；`begin/end` 按完美哈希槽位顺序迭代，不保证输入顺序。`operator==` 比较键值映射，与布局无关。
-- 透明查询：`std::string_view` 键接受字面量、`const char*` 和 `std::string`；默认字符串比较逐字节覆盖，自定义 `Equal` 始终调用。
-- `Hash`、`Equal` 必须是空类型、默认可构造、`noexcept` 可调用。默认可哈希整数、枚举、`std::string_view`、`std::string`；其它类型回退到 `std::hash`（不保证 constexpr）。
-- 默认整数/枚举直接进入种子乘法，不再做 MUM 归一化。自定义 Hash 若保证返回至少 64 位且已 avalanche，可声明 `static constexpr bool is_avalanching = true` 或 `using is_avalanching = void;`；否则表先做一次 MUM。两个不同 Key 共用同一 64 位表哈希时无法修复，构造失败。
-- Key、Value 为 structural 类型时，表可作 NTTP：`template<auto Map>`。
-- 预哈希：`auto token = map.hash_for(query);` 返回 8 B 不透明 `hashed_key`，可与 query 一起缓存；`find/contains/count/at(query, token)` 跳过用户哈希，其余校验照常。token 必须来自同一 Key/Hash/N 的表且对应相等查询。
+- `N` is the exact number of entries; Keys must be unique. The read-only interface is `find`, `contains`, `count`, `at`, and `operator[]`. `at` throws `tessera::out_of_range` for a missing Key; `operator[]` requires the Key to exist (otherwise undefined behavior).
+- `size()` and `empty()` are constant expressions. `begin/end` iterate in perfect-hash slot order, not input order. `operator==` compares the key/value mapping independently of layout.
+- Heterogeneous lookup: a `std::string_view`-keyed map accepts literals, `const char*`, and `std::string`. The default string comparison covers every byte; a custom `Equal` is always called.
+- `Hash` and `Equal` must be empty, default-constructible, and `noexcept`-invocable. The default Hash handles integers, enums, `std::string_view`, and `std::string`; other types fall back to `std::hash` (not guaranteed constexpr).
+- Default integer/enum hashes go directly into the seed multiply without MUM normalization. A custom Hash that returns at least 64 bits and already avalanches may declare `static constexpr bool is_avalanching = true` or `using is_avalanching = void;`; otherwise the table applies one MUM step. Two distinct Keys that share the same 64-bit table hash cannot be repaired, so construction fails.
+- When Key and Value are structural types, the map can be a non-type template parameter: `template<auto Map>`.
+- Prehashing: `auto token = map.hash_for(query);` returns an 8-byte opaque `hashed_key` that can be cached with the query. `find/contains/count/at(query, token)` skips the user hash; all other checks still run. A token must come from a map with the same Key/Hash/N and correspond to an equal query.
 
-### 构造
+### Construction
 
 ```cpp
-// 1–32 条：显式写出 Key/Value，数量自动推导。
+// 1-32 entries: write Key/Value explicitly; the count is deduced.
 constexpr auto status = tessera::make_map<std::string_view, int>(
     {"OK", 200}, {"CREATED", 201});
 
-// 更多条目或已有 pair 数据：std::array / C 数组；左值复制，右值移动。
+// More entries or existing pair data: std::array / C array; lvalues copy, rvalues move.
 constexpr std::array entries{std::pair{1, 10}, std::pair{2, 20}};
 constexpr auto numbers = tessera::make_map(entries);
 constexpr auto empty = tessera::make_map<int, int>();
 ```
 
-不接受 `make_map(std::pair{...}, ...)` 的对象直传，也没有字面量 DSL；自定义策略写作 `make_map<Key, Value, MyHash, MyEqual>(items)`。
+Passing pre-built `std::pair` objects directly to `make_map` is intentionally unsupported, and there is no string-literal DSL. Write explicit `{key, value}` braces or pass an array. Custom policies follow Key and Value: `make_map<Key, Value, MyHash, MyEqual>(items)`.
 
-## 设计
+## Design
 
-### 编译期求解
+### Compile-time solving
 
-1. 每个 Key 只哈希一次，得到 64 位表哈希；重试 seed 时复用。
-2. 每次尝试用一个**奇数 64 位种子** `seed_`：`mixed = hash * seed_`，高 32 位选 bucket，低 32 位选 base。
-3. 按桶大小降序放置。桶内 base 重复则换 seed；单键桶用**后继并查集**直接找下一个空槽，多键桶搜索循环位移 `d`，直到所有槽位唯一且无占用。
-4. 成功后把条目重排到槽位顺序，把位移与桶的 Bloom 掩码压进 `bucket_words_`。最多尝试 256 个确定性 seed；失败路径会区分重复 Key 与哈希碰撞。
+1. Each Key is hashed once to a 64-bit table hash; retries reuse it.
+2. Each attempt uses an **odd 64-bit seed** `seed_`: `mixed = hash * seed_`; the high 32 bits select the bucket and the low 32 bits select the base.
+3. Buckets are placed in descending size order. If two keys in a bucket share a base, the seed is rejected. A singleton bucket uses a **successor disjoint-set** to jump to the next free slot; a multi-key bucket searches for a cyclic displacement `d` until all of its slots are distinct and free.
+4. On success, entries are reordered into slot order and each displacement and bucket Bloom mask is packed into `bucket_words_`. Up to 256 deterministic seeds are tried. The failure path distinguishes duplicate Keys from a 64-bit hash collision.
 
-求解器的临时数组只存在于编译期。同一键集与策略得到与输入顺序无关的确定性布局。
+The solver's temporary arrays exist only during constant evaluation. The same key set and policies produce a deterministic layout independent of input order.
 
-### 运行时查找
+### Runtime lookup
 
 ```cpp
 mixed  = hash * seed_;
@@ -85,23 +87,23 @@ if (entries_[slot].first != query) return end;
 return &entries_[slot];
 ```
 
-- `reduce32(x, N)`：N 为 2 的幂时取高 `log2(N)` 位；否则做 Lemire fast-range：`floor(x*N/2^32)`。
-- bucket word：`N ≤ 65536` 用 `uint32_t`（位移 + 16 位 Bloom 掩码）；更大用 `uint64_t` + 32 位 Bloom。Bloom 是桶内每个 Key 的 hash 派生 bit 的 OR；空桶为 0。Bloom 只可能误放行，不会漏掉存在的 Key。
-- `entries_` 只有 N 项，恰好占 N 个槽；`sizeof(map)` 就是表对象大小（不含 Key/Value 自身拥有的堆资源）。公开字段只用于 structural NTTP，不应修改。
+- `reduce32(x, N)`: when N is a power of two, take the top `log2(N)` bits. Otherwise use Lemire fast-range reduction: `floor(x*N/2^32)`.
+- Bucket word: `uint32_t` for `N <= 65536` (displacement + 16-bit Bloom mask); `uint64_t` with a 32-bit Bloom mask above that. The Bloom mask is the OR of one hash-derived bit per Key in the bucket; an empty bucket has mask 0. Bloom may only produce a false positive, never a false negative.
+- `entries_` has exactly N items filling exactly N slots. `sizeof(map)` is the size of the table object (excluding heap resources owned by Key/Value). The public data members exist for structural NTTP support; do not modify them.
 
-### 代价与限制
+### Cost and constraints
 
-- 编译时间就是求解时间：每个 seed O(N)，多键桶的位移扫描最坏可到 O(N²)。本机 GCC 16.2 `-O2` 下，N=16384 的单表约 28 秒。
-- CMake 为测试和基准放宽常量求值：GCC `-fconstexpr-ops-limit=1000000000`、Clang `-fconstexpr-steps=1000000000`、MSVC `/constexpr:steps1000000000`。大表建议拆到独立翻译单元。
-- 未知查询仍必须哈希并校验完整 Key；只有 Key 本身是编译期常量时，整个查找才可能被折叠为常量。
-- Hash 必须足够分散；全常量 hasher 会被拒绝，不会退化为运行时探测。
-- 标准基线为 C++23；当前布局不依赖 C++26 的 constexpr 异常或持久化动态分配。
+- Compile time is solving time: O(N) per seed attempt, with a worst-case O(N²) displacement scan for a multi-key bucket. On this machine with GCC 16.2 `-O2`, a single N=16384 table takes about 28 seconds.
+- CMake raises constant-evaluation limits for tests and benchmarks: GCC `-fconstexpr-ops-limit=1000000000`, Clang `-fconstexpr-steps=1000000000`, MSVC `/constexpr:steps1000000000`. Split large tables into separate translation units.
+- A runtime query must still hash and verify the full Key. Only when the query itself is a compile-time constant can the entire lookup fold to a constant.
+- Hash must be well distributed. A constant hasher is rejected instead of degrading into runtime probing.
+- The baseline is C++23. The layout does not rely on C++26 constexpr exceptions or persistent dynamic allocation.
 
-## 性能
+## Performance
 
-2026-12-23，i7-4700MQ / GCC 16.2 / `-O2 -DNDEBUG`；同进程交替测量旧分组指纹后端与当前后端，中位数（ns/查询）：
+Measured on 2026-12-23 on an i7-4700MQ with GCC 16.2 and `-O2 -DNDEBUG`. The table compares the previous grouped-fingerprint backend with the current backend in the same process, alternating order; medians in ns/query:
 
-| N | Key | hit：旧 → 新 | miss：旧 → 新 |
+| N | Key | hit: old → new | miss: old → new |
 |---:|---|---:|---:|
 | 1024 | `uint64_t` | 5.55 → 3.28 | 4.01 → 2.33 |
 | 1024 | 16 B `string_view` | 10.24 → 7.20 | 6.51 → 3.75 |
@@ -110,11 +112,11 @@ return &entries_[slot];
 | 16384 | `uint64_t` | 6.49 → 5.58 | 3.78 → 2.66 |
 | 16384 | 16 B `string_view` | 18.32 → 14.66 | 9.56 → 7.08 |
 
-命中改善约 **14%–41%**，未命中改善约 **26%–42%**。完整数据、对象大小与被淘汰的实验见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)；调研记录见 [docs/compile-time-perfect-hash-research.md](docs/compile-time-perfect-hash-research.md)。这些是共享 CPU 上的本地微基准，不是跨库普遍排名。
+Hits improve by about **14%-41%** and misses by **26%-42%**. Full measurements, object sizes, and rejected experiments are in [benchmarks/RESULTS.md](benchmarks/RESULTS.md); research notes are in [docs/compile-time-perfect-hash-research.md](docs/compile-time-perfect-hash-research.md) (both in Chinese). These are local microbenchmarks on a shared CPU, not a blanket ranking against other libraries.
 
-## 构建与测试
+## Build and test
 
-需要 CMake ≥ 3.28；依赖由 FetchContent 固定版本与 SHA256。
+Requires CMake >= 3.28. Dependencies are pinned by SHA256 through FetchContent.
 
 ```bash
 cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -123,7 +125,7 @@ ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo        # Windows: build/ci/tessera_demo.exe
 ```
 
-选项：`TESSERA_BUILD_TESTS`（默认 ON）、`TESSERA_BUILD_DEMO`（默认 ON）、`TESSERA_BUILD_BENCHMARKS`（默认 OFF），基准规模由 `TESSERA_BENCHMARK_SIZES` / `TESSERA_SCENARIO_SIZES` 选择：
+Options: `TESSERA_BUILD_TESTS` (ON by default), `TESSERA_BUILD_DEMO` (ON), `TESSERA_BUILD_BENCHMARKS` (OFF). Benchmark sizes use `TESSERA_BENCHMARK_SIZES` / `TESSERA_SCENARIO_SIZES`:
 
 ```bash
 cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -133,12 +135,12 @@ cmake --build build/bench --target tessera_scenarios_256 --parallel 4
 ./build/bench/tessera_scenarios_256 --benchmark_min_time=0.12s --benchmark_repetitions=5
 ```
 
-[CI](.github/workflows/ci.yml) 在 Ubuntu（GCC 14、Clang 18）和 Windows（MSVC）运行测试、demo 与基准烟测。本地快速迭代可用 `xmake.lua`，规范入口是 CMake。
+[CI](.github/workflows/ci.yml) runs tests, the demo, and benchmark smoke tests on Ubuntu (GCC 14 and Clang 18) and Windows (MSVC). `xmake.lua` is available for quick local iteration; CMake is the canonical build entry point.
 
-## 取舍与相关工作
+## Trade-offs and related work
 
-- 当前实现属于 CHD 族（桶 + 循环位移、大桶优先），但没有 rank 位图、二次位移或压缩 pilot 表；与 [PTHash](https://arxiv.org/abs/2102.11686)、[Frozen](https://github.com/serge-sans-paille/frozen)、[Rust phf](https://github.com/rust-phf/rust-phf)、[PtrHash](https://arxiv.org/abs/2502.15539) 同属静态完美哈希谱系。
-- 不采用 [static_maps](https://arxiv.org/abs/2602.22506) 中不保存 Key 的变体：对不存在的 Key，它可能返回另一个 Key 的 value。Tessera 始终保留 Key 并验证相等。
-- 不引入动态扩容、tombstone、rehash、allocator 或运行时配置。更多设计见 [Modern Minimal Perfect Hashing: A Survey](https://arxiv.org/abs/2506.06536)。
+- The implementation belongs to the CHD family (buckets + cyclic displacements, largest buckets first), but has no rank bitvector, secondary displacement, or compressed pilot table. It is in the same static perfect-hashing family as [PTHash](https://arxiv.org/abs/2102.11686), [Frozen](https://github.com/serge-sans-paille/frozen), [Rust phf](https://github.com/rust-phf/rust-phf), and [PtrHash](https://arxiv.org/abs/2502.15539).
+- We do not use the [static_maps](https://arxiv.org/abs/2602.22506) variant that omits Keys: it can return another Key's value for an absent Key. Tessera always stores Keys and verifies equality.
+- No dynamic growth, tombstones, rehashing, allocators, or runtime configuration. More design references: [Modern Minimal Perfect Hashing: A Survey](https://arxiv.org/abs/2506.06536).
 
-MIT License，见 [LICENSE](LICENSE)。
+MIT License, see [LICENSE](LICENSE).
