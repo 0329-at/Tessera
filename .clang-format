@@ -1,0 +1,15 @@
+BasedOnStyle: Google
+
+# 列宽限制（Google 默认 80，许多团队会放宽到 100 或 120）
+ColumnLimit: 100
+
+# 指针/引用对齐方式（Google 允许两者，但推荐保持一致）
+DerivePointerAlignment: false
+PointerAlignment: Left
+
+# 短函数是否允许放在单行（Google 默认 inline，可按需关闭）
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: false
+
+# 包含块（#include 分组）的排序行为
+IncludeBlocks: Preserve
