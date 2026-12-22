@@ -29,7 +29,7 @@ jobs:
             cxx: clang++-18
             demo: "OFF"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install compiler and Ninja
         run: |
           sudo apt-get update
@@ -42,7 +42,18 @@ jobs:
           -DTESSERA_BUILD_TESTS=ON
           -DTESSERA_BUILD_DEMO=${{ matrix.demo }}
       - name: Build tests
-        run: cmake --build build/ci --parallel 2
+        shell: bash
+        run: |
+          set +e
+          cmake --build build/ci --parallel 2 > build/ci-build.log 2>&1
+          status=$?
+          cat build/ci-build.log
+          if [ "$status" -ne 0 ]; then
+            grep -E 'error:|fatal error|error C[0-9]+|error LNK|FAILED:' build/ci-build.log | head -20 | while IFS= read -r line; do
+              echo "::error::${line//%/%%}"
+            done
+            exit "$status"
+          fi
       - name: Run tests
         run: ctest --test-dir build/ci --output-on-failure
       - name: Run std::print demo
@@ -54,7 +65,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Configure
         run: >
           cmake -S . -B build/ci
@@ -62,7 +73,17 @@ jobs:
           -DTESSERA_BUILD_TESTS=ON
           -DTESSERA_BUILD_DEMO=ON
       - name: Build tests and demo
-        run: cmake --build build/ci --config Release --parallel 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & cmake --build build/ci --config Release --parallel 2 2>&1 | Tee-Object -FilePath build/ci-build.log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Get-Content build/ci-build.log | Select-String -Pattern 'error C[0-9]+|fatal error|error LNK|error:|FAILED:' | Select-Object -First 20 | ForEach-Object {
+              Write-Output ('::error::' + $_.Line.Trim().Replace('%', '%25'))
+            }
+            exit $status
+          }
       - name: Run tests
         run: ctest --test-dir build/ci -C Release --output-on-failure
       - name: Run std::print demo
@@ -73,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install GCC and Ninja
         run: |
           sudo apt-get update
