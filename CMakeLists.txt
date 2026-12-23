@@ -1,11 +1,11 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 3.30)
 project(Tessera VERSION 1.0.0 LANGUAGES CXX)
 
 add_library(tessera INTERFACE)
 add_library(tessera::tessera ALIAS tessera)
 target_include_directories(tessera INTERFACE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
-target_compile_features(tessera INTERFACE cxx_std_23)
+target_compile_features(tessera INTERFACE cxx_std_26)
 
 function(tessera_enable_warnings target)
     if(MSVC)
@@ -15,12 +15,12 @@ function(tessera_enable_warnings target)
     endif()
 endfunction()
 
-option(TESSERA_BUILD_DEMO "Build the std::print demo (needs C++23 <print>)" ON)
+option(TESSERA_BUILD_DEMO "Build the std::print demo" ON)
 if(TESSERA_BUILD_DEMO)
     add_executable(tessera_demo src/main.cpp)
     target_link_libraries(tessera_demo PRIVATE tessera::tessera)
     set_target_properties(tessera_demo PROPERTIES
-        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
     tessera_enable_warnings(tessera_demo)
     # libstdc++'s <print> symbols live in the separate stdc++exp library. clang in
@@ -46,7 +46,7 @@ if(TESSERA_BUILD_TESTS)
     # but not the separate gtest_main archive.
     target_link_libraries(tessera_tests PRIVATE tessera::tessera GTest::gtest)
     set_target_properties(tessera_tests PROPERTIES
-        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     tessera_enable_warnings(tessera_tests)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(tessera_tests PRIVATE -fconstexpr-ops-limit=1000000000)
@@ -92,7 +92,7 @@ if(TESSERA_BUILD_BENCHMARKS)
         target_link_libraries(tessera_bench_${n} PRIVATE
             tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
         set_target_properties(tessera_bench_${n} PROPERTIES
-            CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+            CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
         tessera_enable_warnings(tessera_bench_${n})
         if(n GREATER_EQUAL 4096)
             if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -119,7 +119,7 @@ if(TESSERA_BUILD_BENCHMARKS)
         target_link_libraries(tessera_scenarios_${n} PRIVATE
             tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
         set_target_properties(tessera_scenarios_${n} PROPERTIES
-            CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+            CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
         tessera_enable_warnings(tessera_scenarios_${n})
         if(n GREATER_EQUAL 4096)
             if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

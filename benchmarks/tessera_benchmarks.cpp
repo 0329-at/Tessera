@@ -1,4 +1,4 @@
-// Google Benchmark lookup comparison for tessera::map and other hash tables.
+// Google Benchmark lookup comparison for tessera::constexpr_map and other hash tables.
 //
 // One executable instantiates one TESSERA_BENCH_N (see CMakeLists.txt). This
 // keeps template instantiation and constexpr work bounded while producing the

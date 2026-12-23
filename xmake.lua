@@ -8,7 +8,7 @@ add_rules("mode.debug", "mode.release")
 -- Keep compile_commands.json up to date for clangd/clice.
 add_rules("plugin.compile_commands.autoupdate")
 
-set_languages("c++23")
+set_languages("c++26")
 set_warnings("all", "extra", "pedantic")
 
 add_requires("gtest 1.17.0", {optional = true})

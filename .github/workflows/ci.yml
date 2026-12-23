@@ -13,99 +13,49 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Tessera requires C++26 constexpr containers and constexpr exceptions
+# (P3372/P3068).  GCC 16 on Ubuntu 26.04 is the supported CI compiler;
+# MSVC and Clang are added once their standard libraries provide both.
 jobs:
   linux:
-    name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    name: Linux GCC 16
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux GCC 14
-            cxx: g++-14
-            demo: "ON"
-          - name: Linux Clang 18
-            cxx: clang++-18
-            demo: "OFF"
     steps:
       - uses: actions/checkout@v5
       - name: Install compiler and Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build ${{ matrix.cxx }}
+          sudo apt-get install -y ninja-build g++-16
       - name: Configure
         run: >
           cmake -S . -B build/ci -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
-          -DTESSERA_BUILD_TESTS=ON
-          -DTESSERA_BUILD_DEMO=${{ matrix.demo }}
-      - name: Build tests
-        shell: bash
-        run: |
-          set +e
-          cmake --build build/ci --parallel 2 > build/ci-build.log 2>&1
-          status=$?
-          cat build/ci-build.log
-          if [ "$status" -ne 0 ]; then
-            # Include compiler notes: a failed static_assert explains the
-            # rejected evaluation on the note line after the diagnostic.
-            grep -E 'error:|fatal error|error C[0-9]+|error LNK|FAILED:|note:' build/ci-build.log | head -20 | while IFS= read -r line; do
-              echo "::error::${line//%/%%}"
-            done
-            exit "$status"
-          fi
-      - name: Run tests
-        run: ctest --test-dir build/ci --output-on-failure
-      - name: Run std::print demo
-        if: matrix.demo == 'ON'
-        run: ./build/ci/tessera_demo
-
-  windows:
-    name: Windows MSVC
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - name: Configure
-        run: >
-          cmake -S . -B build/ci
-          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++-16
           -DTESSERA_BUILD_TESTS=ON
           -DTESSERA_BUILD_DEMO=ON
       - name: Build tests and demo
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          & cmake --build build/ci --config Release --parallel 2 2>&1 | Tee-Object -FilePath build/ci-build.log
-          $status = $LASTEXITCODE
-          if ($status -ne 0) {
-            Get-Content build/ci-build.log | Select-String -Pattern 'error C[0-9]+|fatal error|error LNK|error:|FAILED:|note:' | Select-Object -First 20 | ForEach-Object {
-              Write-Output ('::error::' + $_.Line.Trim().Replace('%', '%25'))
-            }
-            exit $status
-          }
+        run: cmake --build build/ci --parallel 2
       - name: Run tests
-        run: ctest --test-dir build/ci -C Release --output-on-failure
+        run: ctest --test-dir build/ci --output-on-failure
       - name: Run std::print demo
-        run: ./build/ci/Release/tessera_demo.exe
+        run: ./build/ci/tessera_demo
 
   benchmark-smoke:
     name: Linux benchmark smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Install GCC and Ninja
+      - name: Install compiler and Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build g++-14
+          sudo apt-get install -y ninja-build g++-16
       - name: Configure benchmarks
         run: >
           cmake -S . -B build/bench -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_CXX_COMPILER=g++-14
+          -DCMAKE_CXX_COMPILER=g++-16
           -DTESSERA_BUILD_TESTS=OFF
           -DTESSERA_BUILD_DEMO=OFF
           -DTESSERA_BUILD_BENCHMARKS=ON
