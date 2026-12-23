@@ -80,23 +80,33 @@ Tessera 属于静态完美哈希家族，与 [PTHash](https://arxiv.org/abs/2102
 ```cpp
 #include <tessera/tessera.hpp>
 #include <array>
+#include <iostream>
 #include <string_view>
 
 using namespace std::literals;
 
-constexpr auto http_items = std::array{
+// 固定协议词汇表：一个小型 HTTP 客户端使用的状态名。
+constexpr auto status_items = std::array{
     std::pair{"OK"sv, 200},
     std::pair{"CREATED"sv, 201},
     std::pair{"NOT FOUND"sv, 404},
 };
-constexpr auto http = tessera::make_map(http_items);
+constexpr auto status_codes = tessera::make_map(status_items);
 
-static_assert(http.at("OK"sv) == 200);
-static_assert(http.find("TEAPOT"sv) == http.end());
-static_assert(http.contains("CREATED"sv));
+int main() {
+    for (std::string_view name : std::array{"CREATED"sv, "TEAPOT"sv}) {
+        if (const auto it = status_codes.find(name); it != status_codes.end())
+            std::cout << name << " -> " << it->second << '\n';
+        else
+            std::cout << name << " -> unknown\n";
+    }
+}
+// 输出:
+// CREATED -> 201
+// TEAPOT -> unknown
 ```
 
-`make_map` 是 `consteval`，所以 map 只作为常量表达式结果存在。它从 `std::array` 推导 `Key`、`Value` 和 `N`。花括号列表无法推导 `N`，所以先把条目放进数组。
+`make_map` 是 `consteval`，所以 map 只作为常量表达式结果存在。它从 `std::array` 推导 `Key`、`Value` 和 `N`。花括号列表无法推导 `N`，所以先把条目放进数组。把文件当作 C++26 编译（`g++ -std=c++26 example.cpp`）；示例使用 `std::cout` 而非 `std::print`，不需要额外库。
 
 使用 CMake 时，把它作为子项目并链接导出的接口目标：
 
@@ -133,14 +143,38 @@ target_link_libraries(app PRIVATE tessera::tessera)
 数组按值传入：左值在编译期调用里被拷贝，右值可以被移动。`std::to_array` 适合长列表或由 `#include` 生成的数据：
 
 ```cpp
-constexpr auto entries = std::to_array<std::pair<int, int>>({
-    {1, 10}, {2, 20}, {3, 30},
-});
-constexpr auto numbers = tessera::make_map(entries);
+#include <tessera/tessera.hpp>
+#include <array>
+#include <cstddef>
+#include <iostream>
+#include <string_view>
 
-constexpr std::pair<int, int> c_entries[] = {{4, 40}, {5, 50}};
-constexpr auto more = tessera::make_map(c_entries);
-constexpr auto none = tessera::make_map<int, int>();
+using namespace std::literals;
+
+// 静态 MIME 表：std::to_array 一次给出 pair 类型。
+constexpr auto mime_items = std::to_array<std::pair<std::string_view, std::string_view>>({
+    {"html", "text/html"},
+    {"json", "application/json"},
+    {"svg", "image/svg+xml"},
+});
+constexpr auto mime_types = tessera::make_map(mime_items);
+
+// 来自外部生成的 C 数组（例如配置头文件）的条目。
+constexpr std::pair<std::string_view, std::size_t> buffer_items[] = {
+    {"header", 512}, {"body", 65536},
+};
+constexpr auto buffer_sizes = tessera::make_map(buffer_items);
+constexpr auto no_entries = tessera::make_map<int, int>();
+
+int main() {
+    std::cout << mime_types.at("json"sv) << '\n';
+    std::cout << buffer_sizes.at("body") << '\n';
+    std::cout << std::boolalpha << no_entries.empty() << '\n';
+}
+// 输出:
+// application/json
+// 65536
+// true
 ```
 
 `make_map` 是 consteval：运行时创建的 `std::array` 不能传给它。把固定数据放在编译期构建；动态数据请用运行时容器。
@@ -149,15 +183,34 @@ constexpr auto none = tessera::make_map<int, int>();
 
 ### 完全存在于编译期的表
 
-常量可以用 `static_assert` 检查；Key 也是常量时，查找在编译期求值。
+常量可以用 `static_assert` 检查；Key 也是常量时，查找在编译期求值。这个例子把固定 HTTP method 枚举转成线协议名称：
 
 ```cpp
-constexpr auto limits_items = std::array{
-    std::pair{"request"sv, 1024}, std::pair{"response"sv, 4096}, std::pair{"event"sv, 512}};
-constexpr auto limits = tessera::make_map(limits_items);
+#include <tessera/tessera.hpp>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <string_view>
 
-static_assert(limits.at("response"sv) == 4096);
-static_assert(limits.find("unknown"sv) == limits.end());
+using namespace std::literals;
+
+enum class method : std::uint8_t { get, post, del };
+
+constexpr auto method_items = std::array{
+    std::pair{method::get, "GET"sv},
+    std::pair{method::post, "POST"sv},
+    std::pair{method::del, "DELETE"sv},
+};
+constexpr auto method_names = tessera::make_map(method_items);
+
+static_assert(method_names.at(method::post) == "POST"sv);
+static_assert(method_names.find(method::get) != method_names.end());
+
+int main() {
+    std::cout << method_names.at(method::del) << '\n';
+}
+// 输出:
+// DELETE
 ```
 
 ### 固定词汇表的运行时分发
@@ -165,6 +218,14 @@ static_assert(limits.find("unknown"sv) == limits.end());
 只要 Key 的集合在编译期确定，运行时才知道具体 Key 的请求也能查表。查找不分配内存，也不加锁。
 
 ```cpp
+#include <tessera/tessera.hpp>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <string_view>
+
+using namespace std::literals;
+
 struct endpoint {
     std::string_view handler;
     unsigned body_limit;
@@ -181,13 +242,34 @@ endpoint find_route(std::string_view request) {
     const auto it = api.find(request);
     return it == api.end() ? endpoint{"not_found", 0} : it->second;
 }
+
+int main() {
+    for (std::string_view request : std::array{"POST /users"sv, "DELETE /nope"sv}) {
+        const endpoint route = find_route(request);
+        std::cout << request << " -> " << route.handler;
+        if (route.body_limit != 0) std::cout << " (body limit " << route.body_limit << ')';
+        std::cout << '\n';
+    }
+}
+// 输出:
+// POST /users -> create_user (body limit 4096)
+// DELETE /nope -> not_found
 ```
 
 ## 自定义哈希与相等
 
-`constexpr_map` 在 `N` 之后还有两个策略模板参数：`Hash`（默认 `default_hash<Key>`）和 `KeyEqual`（默认 `std::equal_to<>`）。两者都必须可默认构造、可在 constexpr 中调用。它们不存储在 map 里；通过 `make_map` 的模板参数传入。
+`constexpr_map` 在 `N` 之后还有两个策略模板参数：`Hash`（默认 `default_hash<Key>`）和 `KeyEqual`（默认 `std::equal_to<>`）。两者都必须可默认构造、可在 constexpr 中调用。它们不存储在 map 里；通过 `make_map` 的模板参数传入。下面的例子把 HTTP header 字段名映射到规范拼写；RFC 9110 规定字段名不区分大小写，所以它提供了大小写不敏感的哈希与相等策略：
 
 ```cpp
+#include <tessera/tessera.hpp>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <string_view>
+
+using namespace std::literals;
+
 constexpr char ascii_lower(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
@@ -212,11 +294,25 @@ struct ci_equal {
     }
 };
 
-constexpr auto names = std::to_array<std::pair<std::string_view, int>>({
-    {"Alpha", 1}, {"Beta", 2}, {"Gamma", 3}});
-constexpr auto lookup = tessera::make_map<std::string_view, int, 3, ci_hash, ci_equal>(names);
-static_assert(lookup.at("ALPHA"sv) == 1);
-static_assert(lookup.find("beta"sv)->second == 2);
+// RFC 9110 字段名不区分大小写；保留规范拼写。
+constexpr auto header_items = std::array{
+    std::pair{"content-type"sv, "Content-Type"sv},
+    std::pair{"content-length"sv, "Content-Length"sv},
+    std::pair{"user-agent"sv, "User-Agent"sv},
+};
+constexpr auto canonical_headers =
+    tessera::make_map<std::string_view, std::string_view, 3, ci_hash, ci_equal>(header_items);
+
+int main() {
+    std::cout << canonical_headers.at("CONTENT-TYPE"sv) << '\n';
+    std::cout << (canonical_headers.find("x-missing"sv) == canonical_headers.end()
+                      ? "x-missing -> not found"
+                      : "x-missing -> found")
+              << '\n';
+}
+// 输出:
+// Content-Type
+// x-missing -> not found
 ```
 
 - `Hash` 被默认构造，并以 Key（或被接受的 `Query`）调用。返回值必须可转换为 `std::uint64_t`。如果结果已经充分分散，可定义 `static constexpr bool is_avalanching = true;` 跳过额外的 MUM 归一化（也识别嵌套的 `is_avalanching` 类型标签）；否则会施加一次 MUM 步骤。
@@ -266,9 +362,9 @@ static_assert(lookup.find("beta"sv)->second == 2);
 
 ### 运行时查找与 Bloom 过滤
 
-对表哈希为 `h` 的查询：
+对表哈希为 `h` 的查询，查找过程如下面的伪代码所示（它不是完整 C++ 程序；真实实现是 `include/tessera/tessera.hpp` 里的 `constexpr_map::find_index`）：
 
-```cpp
+```text
 mixed  = h * seed_;
 bucket = reduce32(high32(mixed), N);
 base   = reduce32(low32(mixed), N);
@@ -332,6 +428,8 @@ bucket word, N >  65536:  [ displacement (up to 32 bits) | Bloom mask (32 bits) 
 ## API 速查
 
 `constexpr_map` 是唯一的公开容器类型；两个异常类和公开定制点（`default_hash`、`safe_query`）构成其余公开面。
+
+这一节的代码块是声明摘要，不是可独立运行的程序；完整可运行示例见[快速开始](#快速开始)和[典型用法](#典型用法)。
 
 ### 类型与工厂
 
@@ -409,9 +507,25 @@ constexpr const Value& at(const Query& query) const;
 `operator==` 通过 map 的 `KeyEqual` 策略比较 Key/value 映射，不要求槽位布局相同。当 `Value` 支持 `==` 时可用。
 
 ```cpp
-constexpr auto a = tessera::make_map(std::to_array<std::pair<int, int>>({{1, 10}, {2, 20}}));
-constexpr auto b = tessera::make_map(std::to_array<std::pair<int, int>>({{2, 20}, {1, 10}}));
+#include <tessera/tessera.hpp>
+#include <array>
+#include <iostream>
+#include <string_view>
+
+using namespace std::literals;
+
+// 两份独立列出的方法表：顺序不同，映射相同。
+constexpr auto a = tessera::make_map(std::array{
+    std::pair{"GET"sv, 1}, std::pair{"POST"sv, 2}});
+constexpr auto b = tessera::make_map(std::array{
+    std::pair{"POST"sv, 2}, std::pair{"GET"sv, 1}});
 static_assert(a == b);
+
+int main() {
+    std::cout << (a == b ? "same mapping\n" : "different mapping\n");
+}
+// 输出:
+// same mapping
 ```
 
 ### 异常
@@ -421,18 +535,42 @@ static_assert(a == b);
 | `tessera::construction_error` | `std::logic_error` | `make_map` 失败：重复 Key、相同 64 位哈希或 seed 预算耗尽 |
 | `tessera::out_of_range` | `std::out_of_range` | `at()` 查询不存在 |
 
-在 C++26 中，两者都可以用于常量求值。调用方可以捕获：
+在 C++26 中，两者都可以用于常量求值。下面的完整程序捕获两次缺失 Key：第一次在编译期由 `consteval` 辅助函数捕获，第二次在运行时捕获：
 
 ```cpp
+#include <tessera/tessera.hpp>
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+
+using namespace std::literals;
+
+constexpr auto status_items = std::array{
+    std::pair{"OK"sv, 200},
+    std::pair{"NOT FOUND"sv, 404},
+};
+constexpr auto status_codes = tessera::make_map(status_items);
+
 consteval bool missing_is_reported() {
     try {
-        (void)http.at("TEAPOT"sv);
+        (void)status_codes.at("TEAPOT"sv);
     } catch (const std::out_of_range&) {
         return true;
     }
     return false;
 }
 static_assert(missing_is_reported());
+
+int main() {
+    try {
+        std::cout << status_codes.at("TEAPOT"sv) << '\n';
+    } catch (const std::out_of_range& e) {
+        std::cout << "out_of_range: " << e.what() << '\n';
+    }
+}
+// 输出:
+// out_of_range: tessera::constexpr_map::at: key not found
 ```
 
 若未捕获，失败的常量求值就是编译错误（诊断中带有异常消息）。运行时同样的异常会正常抛出。
