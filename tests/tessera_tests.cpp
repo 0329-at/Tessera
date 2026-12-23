@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -23,8 +24,33 @@ struct hash<collision_key> {
 };
 }
 
+// Makes equality observable while using the same identity hash and
+// "already avalanching" marker as a small integral key.  The Bloom bit must
+// come from the seeded hash: raw small integers have no high bits, so using
+// table_hash directly would put every key in bit 0 and reject nothing.
+struct counted_key {
+    int value;
+};
+inline std::size_t counted_key_equality_calls = 0;
+inline bool operator==(const counted_key& a, const counted_key& b) noexcept {
+    ++counted_key_equality_calls;
+    return a.value == b.value;
+}
+namespace tessera::detail {
+template <>
+struct default_hash<counted_key> {
+    static constexpr bool is_avalanching = true;
+    constexpr std::uint64_t operator()(const counted_key& key) const noexcept {
+        return static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.value));
+    }
+};
+}
+
 namespace {
 using namespace std::literals;
+
+static_assert(std::derived_from<tessera::out_of_range, std::out_of_range>);
+static_assert(std::derived_from<tessera::construction_error, std::logic_error>);
 
 inline constexpr auto http = tessera::make_map<std::string_view, int>(
     {"OK", 200}, {"CREATED", 201}, {"NO CONTENT", 204}, {"NOT FOUND", 404},
@@ -36,7 +62,7 @@ static_assert(http.find("OK"sv)->second == 200);
 static_assert(http.find("missing"sv) == http.end());
 static_assert(http.count("CREATED"sv) == 1 && http.count("missing"sv) == 0);
 static_assert(http.at("IM A TEAPOT"sv) == 418);
-static_assert(http["UNPROCESSABLE CONTENT"] == 422);
+static_assert(http.at("UNPROCESSABLE CONTENT") == 422);
 static_assert(http.find("GET"sv) == http.end());
 static_assert(http.begin() != http.end() && http.end() - http.begin() == http.size());
 static_assert(std::same_as<decltype(http)::key_type, std::string_view>);
@@ -74,6 +100,21 @@ static_assert(singleton.size() == 1 && singleton.at(7) == 70 && singleton.find(8
 template <class Key>
 concept accepts_direct_pair_entries = requires(std::pair<Key, int> a, std::pair<Key, int> b) { tessera::make_map(a, b); };
 static_assert(!accepts_direct_pair_entries<int>);
+
+// Lookup accepts the Key itself, plus string_view-compatible queries for
+// string keys.  Arithmetic conversions do not participate: they could change
+// the hashed value relative to the one used for equality.
+template <class Map, class Query>
+concept accepts_lookup = requires(const Map& map, const Query& query) { map.find(query); };
+template <class Map>
+concept supports_subscript = requires(const Map& map) { map[0]; };
+static_assert(accepts_lookup<decltype(http), const char*>);
+static_assert(accepts_lookup<decltype(http), std::string>);
+static_assert(accepts_lookup<decltype(http), std::string_view>);
+static_assert(!accepts_lookup<decltype(empty), long long>);
+static_assert(!accepts_lookup<decltype(empty), double>);
+static_assert(!accepts_lookup<decltype(empty), short>);
+static_assert(!supports_subscript<decltype(empty)>);
 
 constexpr std::uint64_t splitmix64(std::uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ULL;
@@ -245,13 +286,13 @@ TEST(TesseraMap, RuntimeLookupAndErrors) {
     EXPECT_EQ(http.find(std::string{"OK"})->second, 200);
     EXPECT_EQ(http.at(std::string{"CREATED"}), 201);
     EXPECT_EQ(http.count(std::string{"OK"}), 1u);
-    EXPECT_EQ(http[std::string_view{"NOT FOUND"}], 404);
+    EXPECT_EQ(http.at(std::string_view{"NOT FOUND"}), 404);
     EXPECT_EQ(own.at(std::string{"two"}), 2);
     EXPECT_EQ(own.find(std::string_view{"four"}), own.end());
     try {
         (void)http.at("TEAPOT"sv);
         FAIL() << "at() should reject a missing key";
-    } catch (const tessera::out_of_range& e) {
+    } catch (const std::out_of_range& e) {
         EXPECT_NE(std::string_view{e.what()}.find("map::at"), std::string_view::npos);
     }
 
@@ -259,7 +300,7 @@ TEST(TesseraMap, RuntimeLookupAndErrors) {
     try {
         (void)tessera::make_map(pairs);
         FAIL() << "duplicate key accepted";
-    } catch (const tessera::construction_error& e) {
+    } catch (const std::logic_error& e) {
         EXPECT_NE(std::string_view{e.what()}.find("keys must be unique"), std::string_view::npos);
     }
 
@@ -267,9 +308,33 @@ TEST(TesseraMap, RuntimeLookupAndErrors) {
     try {
         (void)tessera::make_map(colliding);
         FAIL() << "colliding keys accepted";
-    } catch (const tessera::construction_error& e) {
+    } catch (const std::logic_error& e) {
         EXPECT_NE(std::string_view{e.what()}.find("same 64-bit hash"), std::string_view::npos);
     }
+}
+
+TEST(TesseraMap, SmallIntegerBloomRejectsAbsentKeys) {
+    constexpr std::size_t count = 256;
+    std::array<std::pair<counted_key, int>, count> items{};
+    for (std::size_t i = 0; i < count; ++i)
+        items[i] = {counted_key{static_cast<int>(i)}, static_cast<int>(i)};
+    const auto table = tessera::make_map(items);
+
+    counted_key_equality_calls = 0;
+    for (int i = 0; i < static_cast<int>(count); ++i) {
+        const auto it = table.find(counted_key{i});
+        ASSERT_NE(it, table.end());
+        EXPECT_EQ(it->second, i);
+    }
+    EXPECT_EQ(counted_key_equality_calls, count);
+
+    counted_key_equality_calls = 0;
+    for (int query = 4096; query < 4608; ++query) {
+        EXPECT_EQ(table.find(counted_key{query}), table.end());
+    }
+    // Without a seeded Bloom bit every absent query that lands in a non-empty
+    // bucket would have to compare a Key; only a small false-positive rate is OK.
+    EXPECT_LT(counted_key_equality_calls, 128u);
 }
 
 TEST(TesseraMap, RandomLayoutAndLookup) {

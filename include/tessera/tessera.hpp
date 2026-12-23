@@ -14,10 +14,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <limits>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -37,30 +37,18 @@
 
 namespace tessera {
 
-/// Thrown (or rejected during constant evaluation) when a table cannot be built,
-/// for example because keys are duplicated.
-class construction_error : public std::exception {
-    const char* message_;
-
+/// Thrown when a table cannot be built, for example because keys are duplicated.
+/// Derives from std::logic_error so standard handlers can catch it.
+class construction_error : public std::logic_error {
 public:
-    // std::exception is not guaranteed to be a literal type in C++23.  Throw
-    // these at runtime; a failed constant-evaluated construction/at() is still
-    // diagnosed by the compiler when that branch is reached.
-    explicit construction_error(const char* message) noexcept
-        : message_(message) {}
-
-    const char* what() const noexcept override { return message_; }
+    explicit construction_error(const char* message) : std::logic_error(message) {}
 };
 
-/// Thrown by at() when the requested key is absent.
-class out_of_range : public std::exception {
-    const char* message_;
-
+/// Thrown by at() when the requested key is absent.  Derives from
+/// std::out_of_range so standard handlers can catch it.
+class out_of_range : public std::out_of_range {
 public:
-    explicit out_of_range(const char* message) noexcept
-        : message_(message) {}
-
-    const char* what() const noexcept override { return message_; }
+    explicit out_of_range(const char* message) : std::out_of_range(message) {}
 };
 
 template <class Key, class Value, std::size_t N>
@@ -429,16 +417,35 @@ struct default_hash<std::string> {
     }
 };
 
-// Lookup always uses the library's default hash and equality. A transparent
-// Query is accepted when those defaults can process it.
+// Lookup always uses the library's default hash and equality.  The Key itself
+// is always accepted.  A different Query type is accepted only for string keys
+// (std::string or std::string_view) and when it converts to std::string_view.
+// In particular an integer key does not accept wider arithmetic types: an
+// implicit conversion could hash the narrowed value while comparing the
+// original query, so hash and equality would disagree.
+template <class Key>
+concept string_key =
+    std::same_as<Key, std::string> || std::same_as<Key, std::string_view>;
+
 template <class Key, class Query>
-concept lookup_query = requires(const Query& query, const Key& key) {
-    { default_hash<Key>{}(query) } -> std::convertible_to<std::uint64_t>;
-    { std::equal_to<>{}(key, query) } -> std::convertible_to<bool>;
-} && std::is_nothrow_convertible_v<
-         std::invoke_result_t<default_hash<Key>, const Query&>, std::uint64_t>
-  && std::is_nothrow_convertible_v<
-         std::invoke_result_t<std::equal_to<>, const Key&, const Query&>, bool>;
+concept lookup_query =
+    requires(const Query& query, const Key& key) {
+        { default_hash<Key>{}(query) } -> std::convertible_to<std::uint64_t>;
+        { std::equal_to<>{}(key, query) } -> std::convertible_to<bool>;
+    } &&
+    std::is_nothrow_convertible_v<
+        std::invoke_result_t<default_hash<Key>, const Query&>, std::uint64_t> &&
+    std::is_nothrow_convertible_v<
+        std::invoke_result_t<std::equal_to<>, const Key&, const Query&>, bool> &&
+    (std::same_as<Key, std::remove_cvref_t<Query>> ||
+     (string_key<Key> && std::convertible_to<const Query&, std::string_view>));
+
+// True when a lookup through this Query can promise not to throw.
+template <class Key, class Query>
+concept nothrow_lookup =
+    lookup_query<Key, Query> &&
+    std::is_nothrow_invocable_v<default_hash<Key>, const Query&> &&
+    std::is_nothrow_invocable_v<std::equal_to<>, const Key&, const Query&>;
 
 // The parameter type makes {"key", value} work without letting a std::pair
 // object slip through to the explicit-brace factory.
@@ -552,8 +559,8 @@ constexpr std::uint64_t table_hash(const Query& query)
 // Each bucket stores one packed word:
 //   bits [0, displacement_bits)        cyclic displacement
 //   bits [displacement_bits, ...]       a small Bloom mask of its keys' fingerprints
-// The mask is zero for an empty bucket and is the OR of one hash-derived bit
-// per bucket member otherwise.  A lookup tests its own bit before touching
+// The mask is zero for an empty bucket and is the OR of one bit derived from
+// each member's seeded hash.  A lookup tests its own bit before touching
 // the entries array: even multi-key buckets reject most absent keys without
 // the random, cache-missing entry load.  A false positive is harmless; the
 // complete key comparison still decides.  Words are uint32_t through N=65536
@@ -573,9 +580,17 @@ struct bucket_word_layout {
     static constexpr std::uint64_t mask_field_mask =
         (std::uint64_t{1} << mask_bits) - 1;
 
-    static constexpr std::uint64_t bloom_bit(std::uint64_t hash) noexcept {
+    static constexpr std::uint64_t bloom_bit(std::uint64_t mixed) noexcept {
+        // Fold the high and low halves of the seeded product.  Taken from the
+        // top of mixed directly, the Bloom bits would duplicate the bucket
+        // selector for power-of-two table sizes (every key in a bucket would
+        // share them).  Folding makes them depend on the low half, whose top
+        // bits are the base lane, so members of one bucket differ there.
+        const std::uint32_t folded =
+            static_cast<std::uint32_t>(mixed) ^
+            static_cast<std::uint32_t>(mixed >> 32);
         return std::uint64_t{1} <<
-               ((hash >> (64 - bloom_bits)) & (mask_bits - 1));
+               ((folded >> (32 - bloom_bits)) & (mask_bits - 1));
     }
 };
 
@@ -601,9 +616,10 @@ constexpr std::uint32_t reduce_to_range(std::uint32_t value) noexcept {
     }
 }
 
+// Split an already seeded table hash into its bucket and base lanes.  Callers
+// may keep the product for the Bloom bit without multiplying a second time.
 template <std::size_t N>
-constexpr split_hash split_table_hash(std::uint64_t hash, std::uint64_t seed) noexcept {
-    const std::uint64_t mixed = hash * seed;
+constexpr split_hash split_table_hash(std::uint64_t mixed) noexcept {
     return {reduce_to_range<N>(static_cast<std::uint32_t>(mixed >> 32)),
             reduce_to_range<N>(static_cast<std::uint32_t>(mixed))};
 }
@@ -641,7 +657,8 @@ struct layout_state {
 
 // A repeated 64-bit hash cannot be repaired by any seed.  Distinguish true
 // duplicate keys (the public uniqueness error) from two distinct keys that
-// happen to share a 64-bit hash.
+// happen to share a 64-bit hash.  This runs only after the first seed attempt
+// fails, so its sort is not on the successful construction path.
 template <class Key, std::size_t N, class KeyAt>
 constexpr void reject_duplicate_hashes(const std::array<std::uint64_t, N>& hashes,
                                        KeyAt key_at) {
@@ -700,7 +717,8 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
             const std::uint64_t seed = seed_for_attempt(attempt);
             counts.fill(0);
             for (std::size_t i = 0; i < N; ++i) {
-                const split_hash split = split_table_hash<N>(hashes[i], seed);
+                const std::uint64_t mixed = hashes[i] * seed;
+                const split_hash split = split_table_hash<N>(mixed);
                 bucket_of_key[i] = split.bucket;
                 base_of_key[i] = split.base;
                 ++counts[split.bucket];
@@ -831,7 +849,7 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
                     std::uint64_t mask = 0;
                     for (std::uint32_t j = bucket_starts[bucket];
                          j < bucket_starts[bucket + 1]; ++j) {
-                        mask |= word_layout::bloom_bit(hashes[bucket_members[j]]);
+                        mask |= word_layout::bloom_bit(hashes[bucket_members[j]] * seed);
                     }
                     layout.bucket_words[bucket] =
                         static_cast<typename layout_type::word_type>(
@@ -857,6 +875,10 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
 /// N is the exact number of entries.  Keys are unique, and lookup never
 /// allocates or modifies the map.  Supported Key types are integers, enums,
 /// std::string, std::string_view, and types with a constexpr std::hash.
+/// A std::string_view key does not own its text: the referenced characters must
+/// outlive the map.  Lookup accepts the Key itself; for string keys it also
+/// accepts any type convertible to std::string_view.  Missing keys are reported
+/// by find()/at(); there is deliberately no operator[].
 template <class Key, class Value, std::size_t N>
 class map {
     static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
@@ -890,8 +912,6 @@ public:
     static constexpr bool empty() noexcept { return N == 0; }
     constexpr const_iterator begin() const noexcept { return entries_.begin(); }
     constexpr const_iterator end() const noexcept { return entries_.end(); }
-    constexpr const_iterator begin() noexcept { return entries_.cbegin(); }
-    constexpr const_iterator end() noexcept { return entries_.cend(); }
     constexpr const_iterator cbegin() const noexcept { return entries_.cbegin(); }
     constexpr const_iterator cend() const noexcept { return entries_.cend(); }
 
@@ -910,23 +930,11 @@ public:
         return true;
     }
 
-    TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator find(const key_type& key) const
-        noexcept(std::is_nothrow_invocable_v<detail::default_hash<Key>, const key_type&> &&
-                 std::is_nothrow_invocable_v<std::equal_to<>, const key_type&, const key_type&>) {
-        return find_impl(key);
-    }
-
     template <class Query>
         requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator find(const Query& query) const
-        noexcept(std::is_nothrow_invocable_v<detail::default_hash<Key>, const Query&> &&
-                 std::is_nothrow_invocable_v<std::equal_to<>, const key_type&, const Query&>) {
+        noexcept(detail::nothrow_lookup<Key, Query>) {
         return find_impl(query);
-    }
-
-    TESSERA_DETAIL_FORCE_INLINE constexpr bool contains(const key_type& key) const
-        noexcept(noexcept(find(key))) {
-        return find(key) != end();
     }
 
     template <class Query>
@@ -936,11 +944,6 @@ public:
         return find(query) != end();
     }
 
-    TESSERA_DETAIL_FORCE_INLINE constexpr size_type count(const key_type& key) const
-        noexcept(noexcept(find(key))) {
-        return contains(key) ? size_type{1} : size_type{0};
-    }
-
     template <class Query>
         requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr size_type count(const Query& query) const
@@ -948,36 +951,27 @@ public:
         return contains(query) ? size_type{1} : size_type{0};
     }
 
-    constexpr const Value& at(const key_type& key) const { return at_impl(key); }
-
     template <class Query>
         requires detail::lookup_query<Key, Query>
     constexpr const Value& at(const Query& query) const { return at_impl(query); }
-
-    // Precondition: key is present.  Unlike std::map::operator[], this read-only
-    // map cannot insert; a missing key is undefined behaviour.  Use at() or find()
-    // when absence is possible.
-    constexpr const Value& operator[](const key_type& key) const noexcept(noexcept(find(key))) {
-        return find(key)->second;
-    }
 
 private:
     template <class Query>
         requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator
     find_impl(const Query& query) const
-        noexcept(std::is_nothrow_invocable_v<detail::default_hash<Key>, const Query&> &&
-                 std::is_nothrow_invocable_v<std::equal_to<>, const key_type&, const Query&>) {
+        noexcept(detail::nothrow_lookup<Key, Query>) {
         if constexpr (N == 0) {
             return end();
         } else {
             const std::uint64_t hash = detail::table_hash<Key>(query);
+            const std::uint64_t mixed = hash * seed_;
             using word_layout = detail::bucket_word_layout<N>;
-            const detail::split_hash split = detail::split_table_hash<N>(hash, seed_);
+            const detail::split_hash split = detail::split_table_hash<N>(mixed);
             const std::uint64_t word = bucket_words_[split.bucket];
             const std::uint64_t bloom =
                 (word >> word_layout::displacement_bits) & word_layout::mask_field_mask;
-            if ((bloom & word_layout::bloom_bit(hash)) == 0) {
+            if ((bloom & word_layout::bloom_bit(mixed)) == 0) {
                 return end();
             }
             std::uint64_t slot =
@@ -1002,8 +996,11 @@ private:
         return it->second;
     }
 
+    // A concept can check callability but C++23 cannot test whether a call is
+    // usable in a constant expression.  A non-constexpr std::hash still fails
+    // where make_map is evaluated as a constant expression.
     static_assert(detail::lookup_query<Key, Key>,
-                  "Key must support constexpr hashing and equality");
+                  "Key must support hashing and equality; both must be constexpr for compile-time maps");
 };
 
 namespace detail {
@@ -1041,12 +1038,13 @@ template <class Key, class Value>
 constexpr auto make_map() -> map<Key, Value, 0> {
     return detail::map_builder::build<Key, Value>(std::array<std::pair<Key, Value>, 0>{});
 }
-
-
-/// Explicitly typed braced entries: 1..32 entries, with the count chosen by overload resolution.
+/// Explicitly typed braced entries: 1..32 entries, with the count chosen by
+/// overload resolution.  A parameter pack cannot be deduced from a braced-init
+/// list, so these arities are written out explicitly; 32 covers everyday tables.
 ///   auto http = tessera::make_map<std::string_view, int>({"OK", 200}, {"CREATED", 201});
-/// The braced parameter type is deliberately distinct from std::pair. Pass a std::array or
-/// C array for larger tables, or when the entries are already std::pair objects.
+/// The braced parameter type is deliberately distinct from std::pair.  Pass a
+/// std::array or C array for larger tables, or when the entries are already
+/// std::pair objects.
 
 template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0)

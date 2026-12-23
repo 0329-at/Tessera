@@ -51,7 +51,7 @@ static_assert(route_id(route_ids, 9) == -1);
 int main() {
     std::print("HTTP status: CREATED -> {}\n", http_status.at("CREATED"sv));
 
-    std::print("\nAPI endpoints (perfect-hash slot order):\n");
+    std::print("\nAPI endpoints (iteration order is unspecified):\n");
     for (const char* request : {"POST /users", "DELETE /nope"}) {
         if (const auto it = api.find(request); it != api.end()) {
             std::print("  {} -> {} (body limit {})\n", request, it->second.handler,
