@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -64,7 +63,12 @@ public:
     const char* what() const noexcept override { return message_; }
 };
 
+template <class Key, class Value, std::size_t N>
+class map;
+
 namespace detail {
+
+struct map_builder;
 
 // SplitMix64's finalizer.  It is a bijection on 64-bit values and has good
 // avalanche properties even for consecutive inputs.
@@ -373,6 +377,7 @@ constexpr std::uint64_t hash_bytes(std::string_view text) noexcept {
 // during constant evaluation.
 template <class T>
 struct default_hash {
+    static constexpr bool is_avalanching = false;
     constexpr std::uint64_t operator()(const T& value) const
         noexcept(noexcept(std::hash<T>{}(value)))
         requires requires(const T& key) {
@@ -424,14 +429,16 @@ struct default_hash<std::string> {
     }
 };
 
-// A lookup query may use a different key-like type when both policies accept
-// it.  Non-throwing conversions keep the conditional noexcept on find honest.
-template <class Hash, class Equal, class Key, class Query>
-concept queryable = requires(const Query& query, const Key& key) {
-    { std::invoke(Hash{}, query) } -> std::convertible_to<std::uint64_t>;
-    { std::invoke(Equal{}, key, query) } -> std::convertible_to<bool>;
-} && std::is_nothrow_convertible_v<std::invoke_result_t<Hash, const Query&>, std::uint64_t>
-  && std::is_nothrow_convertible_v<std::invoke_result_t<Equal, const Key&, const Query&>, bool>;
+// Lookup always uses the library's default hash and equality. A transparent
+// Query is accepted when those defaults can process it.
+template <class Key, class Query>
+concept lookup_query = requires(const Query& query, const Key& key) {
+    { default_hash<Key>{}(query) } -> std::convertible_to<std::uint64_t>;
+    { std::equal_to<>{}(key, query) } -> std::convertible_to<bool>;
+} && std::is_nothrow_convertible_v<
+         std::invoke_result_t<default_hash<Key>, const Query&>, std::uint64_t>
+  && std::is_nothrow_convertible_v<
+         std::invoke_result_t<std::equal_to<>, const Key&, const Query&>, bool>;
 
 // The parameter type makes {"key", value} work without letting a std::pair
 // object slip through to the explicit-brace factory.
@@ -462,13 +469,13 @@ reorder_items(std::array<std::pair<Key, Value>, N>& items,
 // first and last words cover every byte, so a hit needs no memcmp call.  This
 // is exactly the byte coverage used by hash_bytes: no sampled equality is
 // allowed (an embedded NUL or a differing middle byte must still be found).
-template <class Equal, class Key, class Query>
-TESSERA_DETAIL_FORCE_INLINE constexpr bool equal_to_query(const Key& key, const Query& query)
-    noexcept(std::is_nothrow_invocable_v<Equal, const Key&, const Query&>) {
+template <class Key, class Query>
+TESSERA_DETAIL_FORCE_INLINE constexpr bool keys_equal(const Key& key, const Query& query)
+    noexcept(std::is_nothrow_invocable_v<std::equal_to<>, const Key&, const Query&>) {
     constexpr bool string_keys =
         std::same_as<Key, std::string_view> || std::same_as<Key, std::string>;
     constexpr bool string_queries = std::convertible_to<const Query&, std::string_view>;
-    if constexpr (std::same_as<Equal, std::equal_to<>> && string_keys && string_queries) {
+    if constexpr (string_keys && string_queries) {
         const std::string_view lhs = key;
         const std::string_view rhs = query;
         const std::size_t size = lhs.size();
@@ -497,14 +504,9 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool equal_to_query(const Key& key, const 
         return lhs[0] == rhs[0] && lhs[size / 2] == rhs[size / 2] &&
                lhs[size - 1] == rhs[size - 1];
     } else {
-        return std::invoke(Equal{}, key, query);
+        return std::equal_to<>{}(key, query);
     }
 }
-
-} // namespace detail
-
-
-namespace detail {
 
 // --------------------------------------------------------------------------
 // A compile-time perfect-hash solver.
@@ -520,18 +522,6 @@ namespace detail {
 // exists.  Nothing in this search remains at run time.
 // --------------------------------------------------------------------------
 
-template <class Hash>
-inline constexpr bool hash_is_avalanching_v = []() constexpr {
-    // ankerl::unordered_dense uses a nested type tag (is_avalanching = void).
-    if constexpr (requires { typename Hash::is_avalanching; }) {
-        return true;
-    } else if constexpr (requires { static_cast<bool>(Hash::is_avalanching); }) {
-        return static_cast<bool>(Hash::is_avalanching);
-    } else {
-        return false;
-    }
-}();
-
 // XOR of the low and high halves of a 64x64 -> 128-bit product.  A single
 // multiply-and-fold spreads integer identities over the full 64-bit range.
 constexpr std::uint64_t mum_mix(std::uint64_t value,
@@ -539,17 +529,17 @@ constexpr std::uint64_t mum_mix(std::uint64_t value,
     return mum_pair(value, constant);
 }
 
-// A custom hasher whose result is already a full-width avalanche can opt out
-// of the normalizer.  Decide from the Key overload so the builder and every
-// heterogeneous query take the same branch.
-template <class Hash, class Key, class Query>
+// Hash a Key or a compatible query through the built-in hasher.  Strong
+// built-ins skip the normalizer; generic std::hash users get one MUM step.
+template <class Key, class Query>
 constexpr std::uint64_t table_hash(const Query& query)
-    noexcept(std::is_nothrow_invocable_v<Hash, const Query&>) {
-    const std::uint64_t raw = static_cast<std::uint64_t>(std::invoke(Hash{}, query));
-    using raw_type = std::invoke_result_t<Hash, const Query&>;
-    using key_raw_type = std::invoke_result_t<Hash, const Key&>;
+    noexcept(std::is_nothrow_invocable_v<default_hash<Key>, const Query&>) {
+    using hasher = default_hash<Key>;
+    const std::uint64_t raw = static_cast<std::uint64_t>(hasher{}(query));
+    using raw_type = std::invoke_result_t<hasher, const Query&>;
+    using key_raw_type = std::invoke_result_t<hasher, const Key&>;
     constexpr bool skip_normalizer =
-        hash_is_avalanching_v<Hash> && sizeof(key_raw_type) >= 8;
+        hasher::is_avalanching && sizeof(key_raw_type) >= 8;
     static_assert(!skip_normalizer || sizeof(raw_type) >= 8,
                   "an is_avalanching hasher must return at least 64 bits for every accepted query");
     if constexpr (skip_normalizer) {
@@ -557,13 +547,6 @@ constexpr std::uint64_t table_hash(const Query& query)
     } else {
         return mum_mix(raw);
     }
-}
-
-inline constexpr std::size_t perfect_bucket_count(std::size_t n) noexcept {
-    // One bucket per entry keeps the average bucket tiny (the largest is
-    // usually 5-6 at N=16384), so base-collision-free seeds and displacement
-    // search are cheap.
-    return n;
 }
 
 // Each bucket stores one packed word:
@@ -650,7 +633,7 @@ constexpr std::uint32_t next_free_slot(std::array<std::uint32_t, N + 1>& parent,
 template <std::size_t N>
 struct layout_state {
     using word_type = typename bucket_word_layout<N>::type;
-    static constexpr std::size_t bucket_count = perfect_bucket_count(N);
+    static constexpr std::size_t bucket_count = N;
     std::array<word_type, bucket_count> bucket_words{};
     std::array<std::uint32_t, N> ranked_sources{};
     std::uint64_t seed = 0;
@@ -658,8 +641,8 @@ struct layout_state {
 
 // A repeated 64-bit hash cannot be repaired by any seed.  Distinguish true
 // duplicate keys (the public uniqueness error) from two distinct keys that
-// happen to share a hash (the caller needs a stronger Hash).
-template <class Key, class Equal, std::size_t N, class KeyAt>
+// happen to share a 64-bit hash.
+template <class Key, std::size_t N, class KeyAt>
 constexpr void reject_duplicate_hashes(const std::array<std::uint64_t, N>& hashes,
                                        KeyAt key_at) {
     std::array<std::uint32_t, N> indices{};
@@ -673,19 +656,19 @@ constexpr void reject_duplicate_hashes(const std::array<std::uint64_t, N>& hashe
         if (q - p > 1) {
             for (std::size_t a = p; a < q; ++a) {
                 for (std::size_t b = a + 1; b < q; ++b) {
-                    if (std::invoke(Equal{}, key_at(indices[a]), key_at(indices[b]))) {
+                    if (keys_equal(key_at(indices[a]), key_at(indices[b]))) {
                         throw construction_error{"tessera: keys must be unique (duplicate key)"};
                     }
                 }
             }
             throw construction_error{
-                "tessera: two keys share the same 64-bit hash; use a stronger Hash"};
+                "tessera: two keys share the same 64-bit hash"};
         }
         p = q;
     }
 }
 
-template <class Key, std::size_t N, class Hash, class Equal, class KeyAt>
+template <class Key, std::size_t N, class KeyAt>
 constexpr layout_state<N> build_layout(KeyAt key_at) {
     using layout_type = layout_state<N>;
     layout_type layout{};
@@ -693,13 +676,9 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
         return layout;
     } else {
         static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
-        static_assert(std::is_empty_v<Hash> && std::default_initializable<Hash>);
-        static_assert(std::is_empty_v<Equal> && std::default_initializable<Equal>);
-        static_assert(perfect_bucket_count(N) == N);
-
         std::array<std::uint64_t, N> hashes{};
         for (std::size_t i = 0; i < N; ++i) {
-            hashes[i] = table_hash<Hash, Key>(key_at(i));
+            hashes[i] = table_hash<Key>(key_at(i));
         }
 
         std::array<std::uint32_t, N> bucket_of_key{};
@@ -716,7 +695,7 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
         std::array<std::uint32_t, N> trial_slots{};
 
         for (std::uint32_t attempt = 0; attempt < max_seed_attempts; ++attempt) {
-            if (attempt == 1) reject_duplicate_hashes<Key, Equal>(hashes, key_at);
+            if (attempt == 1) reject_duplicate_hashes<Key>(hashes, key_at);
 
             const std::uint64_t seed = seed_for_attempt(attempt);
             counts.fill(0);
@@ -866,7 +845,7 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
             }
         }
         throw construction_error{
-            "tessera: could not build a perfect hash; use a stronger Hash or raise the constexpr limits"};
+            "tessera: could not build a perfect hash; raise the constexpr limits"};
     }
 }
 
@@ -875,21 +854,27 @@ constexpr layout_state<N> build_layout(KeyAt key_at) {
 
 /// An immutable, compile-time-built minimal-perfect-hash map with STL-like lookup.
 ///
-/// N is the exact number of entries.  Keys are unique, Hash and Equal are
-/// stateless policies, and lookup never allocates or modifies the map.  The
-/// default Hash is constexpr-friendly for integers, enums, std::string and
-/// std::string_view; provide a custom Hash for other constexpr keys.  A map
-/// with structural Key and Value types may be a template<auto Map> argument.
-template <class Key, class Value, std::size_t N, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+/// N is the exact number of entries.  Keys are unique, and lookup never
+/// allocates or modifies the map.  Supported Key types are integers, enums,
+/// std::string, std::string_view, and types with a constexpr std::hash.
+template <class Key, class Value, std::size_t N>
 class map {
     static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
+    using bucket_word_type = typename detail::bucket_word_layout<N>::type;
 
-    static constexpr std::size_t bucket_count_ = detail::perfect_bucket_count(N);
+    std::array<std::pair<Key, Value>, N> entries_;
+    std::array<bucket_word_type, N> bucket_words_;
+    std::uint64_t seed_ = 0;
 
-    template <class Query>
-        requires detail::queryable<Hash, Equal, Key, Query>
-    static constexpr bool is_heterogeneous_query_v = !std::same_as<std::remove_cvref_t<Query>, Key>;
+    constexpr map(std::array<std::pair<Key, Value>, N> entries,
+                  std::array<bucket_word_type, N> bucket_words,
+                  std::uint64_t seed)
+        noexcept(std::is_nothrow_move_constructible_v<std::pair<Key, Value>>)
+        : entries_(std::move(entries)),
+          bucket_words_(std::move(bucket_words)),
+          seed_(seed) {}
+
+    friend struct detail::map_builder;
 
 public:
     using key_type = Key;
@@ -897,55 +882,21 @@ public:
     using value_type = std::pair<Key, Value>;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
-    using hasher = Hash;
-    using key_equal = Equal;
     using const_iterator = typename std::array<value_type, N>::const_iterator;
     using iterator = const_iterator;
     using const_reference = const value_type&;
-    using bucket_word_type = typename detail::bucket_word_layout<N>::type;
-
-    // Opaque, map-specific table hash.  It deliberately has no public
-    // constructor from an integer, so a raw hash cannot be mistaken for a
-    // token.  Reuse one token for repeated lookups of equal queries.
-    class hashed_key {
-        std::uint64_t hash_;
-        constexpr explicit hashed_key(std::uint64_t hash) noexcept : hash_(hash) {}
-        friend class map;
-
-    public:
-        constexpr hashed_key(const hashed_key&) noexcept = default;
-        constexpr hashed_key& operator=(const hashed_key&) noexcept = default;
-        friend constexpr bool operator==(const hashed_key&, const hashed_key&) noexcept = default;
-    };
-
-    // Public to keep the type structural for template<auto Map> parameters.
-    // entries_ is stored in perfect-hash slot order: entries_[slot] is the
-    // unique key whose lookup slot is slot.  bucket_words_ is one packed
-    // (displacement, Bloom mask) record per bucket, and seed_ is the odd
-    // compile-time-searched multiplier.  Use make_map() rather than
-    // modifying these implementation fields.
-    std::array<value_type, N> entries_;
-    std::array<bucket_word_type, bucket_count_> bucket_words_;
-    std::uint64_t seed_ = 0;
-
-    constexpr map(std::array<value_type, N> entries,
-                  std::array<bucket_word_type, bucket_count_> bucket_words,
-                  std::uint64_t seed) noexcept(std::is_nothrow_move_constructible_v<value_type>)
-        : entries_(std::move(entries)),
-          bucket_words_(std::move(bucket_words)),
-          seed_(seed) {}
 
     static constexpr size_type size() noexcept { return N; }
     static constexpr bool empty() noexcept { return N == 0; }
-    static constexpr size_type bucket_count() noexcept { return bucket_count_; }
     constexpr const_iterator begin() const noexcept { return entries_.begin(); }
     constexpr const_iterator end() const noexcept { return entries_.end(); }
     constexpr const_iterator begin() noexcept { return entries_.cbegin(); }
     constexpr const_iterator end() noexcept { return entries_.cend(); }
     constexpr const_iterator cbegin() const noexcept { return entries_.cbegin(); }
     constexpr const_iterator cend() const noexcept { return entries_.cend(); }
-    // Equality compares the key/value mapping, not slot order or internal
-    // probing state.  It is available when Value itself is equality-comparable.
+
+    // Equality compares the key/value mapping, not slot order.  It is available
+    // when Value itself is equality-comparable.
     friend constexpr bool operator==(const map& lhs, const map& rhs)
         requires requires(const Value& a, const Value& b) {
             { static_cast<bool>(a == b) };
@@ -960,40 +911,17 @@ public:
     }
 
     TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator find(const key_type& key) const
-        noexcept(std::is_nothrow_invocable_v<Hash, const key_type&> &&
-                 std::is_nothrow_invocable_v<Equal, const key_type&, const key_type&>) {
+        noexcept(std::is_nothrow_invocable_v<detail::default_hash<Key>, const key_type&> &&
+                 std::is_nothrow_invocable_v<std::equal_to<>, const key_type&, const key_type&>) {
         return find_impl(key);
     }
 
-    // Precompute the table hash of any query accepted by the regular find.
-    // The token is layout-independent for this map type; a different N or
-    // Hash requires another token from that map's hash_for().
     template <class Query>
-        requires detail::queryable<Hash, Equal, Key, Query>
-    static constexpr hashed_key hash_for(const Query& query)
-        noexcept(std::is_nothrow_invocable_v<Hash, const Query&>) {
-        return hashed_key{detail::table_hash<Hash, Key>(query)};
-    }
-
-    template <class Query>
-        requires(is_heterogeneous_query_v<Query>)
+        requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator find(const Query& query) const
-        noexcept(std::is_nothrow_invocable_v<Hash, const Query&> &&
-                 std::is_nothrow_invocable_v<Equal, const key_type&, const Query&>) {
+        noexcept(std::is_nothrow_invocable_v<detail::default_hash<Key>, const Query&> &&
+                 std::is_nothrow_invocable_v<std::equal_to<>, const key_type&, const Query&>) {
         return find_impl(query);
-    }
-
-    // The two-argument lookup reuses hash_for() and still verifies the full key.
-    // Precondition: token was produced by hash_for() on an equal query from a
-    // map with the same Key, Hash and N.  A mismatched token may miss an entry;
-    // it can never return an entry whose stored key is unequal to query.
-    template <class Query>
-        requires detail::queryable<Hash, Equal, Key, Query>
-    TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator
-    find(const Query& query, const hashed_key& token) const
-        noexcept(std::is_nothrow_invocable_v<Hash, const Query&> &&
-                 std::is_nothrow_invocable_v<Equal, const key_type&, const Query&>) {
-        return find_hashed(query, token.hash_);
     }
 
     TESSERA_DETAIL_FORCE_INLINE constexpr bool contains(const key_type& key) const
@@ -1002,15 +930,7 @@ public:
     }
 
     template <class Query>
-        requires detail::queryable<Hash, Equal, Key, Query>
-    TESSERA_DETAIL_FORCE_INLINE constexpr bool
-    contains(const Query& query, const hashed_key& token) const
-        noexcept(noexcept(find(query, token))) {
-        return find(query, token) != end();
-    }
-
-    template <class Query>
-        requires(is_heterogeneous_query_v<Query>)
+        requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr bool contains(const Query& query) const
         noexcept(noexcept(find(query))) {
         return find(query) != end();
@@ -1022,15 +942,7 @@ public:
     }
 
     template <class Query>
-        requires detail::queryable<Hash, Equal, Key, Query>
-    TESSERA_DETAIL_FORCE_INLINE constexpr size_type
-    count(const Query& query, const hashed_key& token) const
-        noexcept(noexcept(find(query, token))) {
-        return contains(query, token) ? size_type{1} : size_type{0};
-    }
-
-    template <class Query>
-        requires(is_heterogeneous_query_v<Query>)
+        requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr size_type count(const Query& query) const
         noexcept(noexcept(find(query))) {
         return contains(query) ? size_type{1} : size_type{0};
@@ -1039,13 +951,7 @@ public:
     constexpr const Value& at(const key_type& key) const { return at_impl(key); }
 
     template <class Query>
-        requires detail::queryable<Hash, Equal, Key, Query>
-    constexpr const Value& at(const Query& query, const hashed_key& token) const {
-        return at_hashed(query, token.hash_);
-    }
-
-    template <class Query>
-        requires(is_heterogeneous_query_v<Query>)
+        requires detail::lookup_query<Key, Query>
     constexpr const Value& at(const Query& query) const { return at_impl(query); }
 
     // Precondition: key is present.  Unlike std::map::operator[], this read-only
@@ -1057,30 +963,15 @@ public:
 
 private:
     template <class Query>
+        requires detail::lookup_query<Key, Query>
     TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator
     find_impl(const Query& query) const
-        noexcept(std::is_nothrow_invocable_v<Hash, const Query&> &&
-                 std::is_nothrow_invocable_v<Equal, const key_type&, const Query&>) {
+        noexcept(std::is_nothrow_invocable_v<detail::default_hash<Key>, const Query&> &&
+                 std::is_nothrow_invocable_v<std::equal_to<>, const key_type&, const Query&>) {
         if constexpr (N == 0) {
             return end();
         } else {
-            const std::uint64_t hash = detail::table_hash<Hash, Key>(query);
-            return find_hashed(query, hash);
-        }
-    }
-
-    template <class Query>
-    TESSERA_DETAIL_FORCE_INLINE constexpr const_iterator
-    find_hashed(const Query& query, std::uint64_t hash) const
-        noexcept(std::is_nothrow_invocable_v<Hash, const Query&> &&
-                 std::is_nothrow_invocable_v<Equal, const key_type&, const Query&>) {
-        if constexpr (N == 0) {
-            return end();
-        } else {
-            // This is the complete lookup: one table hash, one seeded
-            // multiply and two range reductions, one packed bucket-word load,
-            // one Bloom-bit filter, one cyclic add and one complete-key
-            // verification.  There is no probe loop and no second index.
+            const std::uint64_t hash = detail::table_hash<Key>(query);
             using word_layout = detail::bucket_word_layout<N>;
             const detail::split_hash split = detail::split_table_hash<N>(hash, seed_);
             const std::uint64_t word = bucket_words_[split.bucket];
@@ -1094,7 +985,7 @@ private:
                 (word & word_layout::displacement_mask);
             if (slot >= N) slot -= N;
             const std::size_t index = static_cast<std::size_t>(slot);
-            if (!detail::equal_to_query<Equal>(entries_[index].first, query)) {
+            if (!detail::keys_equal(entries_[index].first, query)) {
                 return end();
             }
             return entries_.begin() + static_cast<difference_type>(index);
@@ -1102,6 +993,7 @@ private:
     }
 
     template <class Query>
+        requires detail::lookup_query<Key, Query>
     constexpr const Value& at_impl(const Query& query) const {
         const const_iterator it = find_impl(query);
         if (it == end()) {
@@ -1110,57 +1002,44 @@ private:
         return it->second;
     }
 
-    template <class Query>
-    constexpr const Value& at_hashed(const Query& query, std::uint64_t hash) const {
-        const const_iterator it = find_hashed(query, hash);
-        if (it == end()) {
-            throw out_of_range{"tessera::map::at: key not found"};
-        }
-        return it->second;
-    }
-
-    static_assert(std::is_empty_v<Hash> && std::default_initializable<Hash>);
-    static_assert(std::is_empty_v<Equal> && std::default_initializable<Equal>);
-    static_assert(detail::queryable<Hash, Equal, Key, Key>);
+    static_assert(detail::lookup_query<Key, Key>,
+                  "Key must support constexpr hashing and equality");
 };
 
 namespace detail {
 
-template <class Key, class Value, std::size_t N, class Hash, class Equal>
-constexpr auto build_map(std::array<std::pair<Key, Value>, N> entries) {
-    // By value: an lvalue array factory copies once; a moved array, including
-    // the explicit-brace overloads, keeps move-only keys and values possible.
-    auto layout = build_layout<Key, N, Hash, Equal>(
-        [&entries](std::size_t i) -> const Key& { return entries[i].first; });
-    auto ordered = reorder_items(entries, layout.ranked_sources, std::make_index_sequence<N>{});
-    return map<Key, Value, N, Hash, Equal>{
-        std::move(ordered), std::move(layout.bucket_words), layout.seed};
-}
+struct map_builder {
+    template <class Key, class Value, std::size_t N>
+    static constexpr auto build(std::array<std::pair<Key, Value>, N> entries) {
+        auto layout = build_layout<Key, N>(
+            [&entries](std::size_t i) -> const Key& { return entries[i].first; });
+        auto ordered = reorder_items(entries, layout.ranked_sources,
+                                     std::make_index_sequence<N>{});
+        return map<Key, Value, N>{
+            std::move(ordered), std::move(layout.bucket_words), layout.seed};
+    }
+};
 
 } // namespace detail
 
 // A C array is copied: its elements are const.  A std::array is passed by value,
 // so an lvalue copies and an rvalue (or std::move) transfers its storage.
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>, std::size_t N>
+template <class Key, class Value, std::size_t N>
 constexpr auto make_map(const std::pair<Key, Value> (&items)[N])
-    -> map<Key, Value, N, Hash, Equal> {
-    return detail::build_map<Key, Value, N, Hash, Equal>(
+    -> map<Key, Value, N> {
+    return detail::map_builder::build<Key, Value>(
         detail::copy_items<Key, Value, N>(items, std::make_index_sequence<N>{}));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>, std::size_t N>
+template <class Key, class Value, std::size_t N>
 constexpr auto make_map(std::array<std::pair<Key, Value>, N> items)
-    -> map<Key, Value, N, Hash, Equal> {
-    return detail::build_map<Key, Value, N, Hash, Equal>(std::move(items));
+    -> map<Key, Value, N> {
+    return detail::map_builder::build<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
-constexpr auto make_map() -> map<Key, Value, 0, Hash, Equal> {
-    return {std::array<std::pair<Key, Value>, 0>{},
-            std::array<typename map<Key, Value, 0, Hash, Equal>::bucket_word_type, 0>{}, 0};
+template <class Key, class Value>
+constexpr auto make_map() -> map<Key, Value, 0> {
+    return detail::map_builder::build<Key, Value>(std::array<std::pair<Key, Value>, 0>{});
 }
 
 
@@ -1169,260 +1048,228 @@ constexpr auto make_map() -> map<Key, Value, 0, Hash, Equal> {
 /// The braced parameter type is deliberately distinct from std::pair. Pass a std::array or
 /// C array for larger tables, or when the entries are already std::pair objects.
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0)
-    -> map<Key, Value, 1, Hash, Equal> {
+    -> map<Key, Value, 1> {
     std::array<std::pair<Key, Value>, 1> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1)
-    -> map<Key, Value, 2, Hash, Equal> {
+    -> map<Key, Value, 2> {
     std::array<std::pair<Key, Value>, 2> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2)
-    -> map<Key, Value, 3, Hash, Equal> {
+    -> map<Key, Value, 3> {
     std::array<std::pair<Key, Value>, 3> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3)
-    -> map<Key, Value, 4, Hash, Equal> {
+    -> map<Key, Value, 4> {
     std::array<std::pair<Key, Value>, 4> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4)
-    -> map<Key, Value, 5, Hash, Equal> {
+    -> map<Key, Value, 5> {
     std::array<std::pair<Key, Value>, 5> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5)
-    -> map<Key, Value, 6, Hash, Equal> {
+    -> map<Key, Value, 6> {
     std::array<std::pair<Key, Value>, 6> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6)
-    -> map<Key, Value, 7, Hash, Equal> {
+    -> map<Key, Value, 7> {
     std::array<std::pair<Key, Value>, 7> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7)
-    -> map<Key, Value, 8, Hash, Equal> {
+    -> map<Key, Value, 8> {
     std::array<std::pair<Key, Value>, 8> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8)
-    -> map<Key, Value, 9, Hash, Equal> {
+    -> map<Key, Value, 9> {
     std::array<std::pair<Key, Value>, 9> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9)
-    -> map<Key, Value, 10, Hash, Equal> {
+    -> map<Key, Value, 10> {
     std::array<std::pair<Key, Value>, 10> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10)
-    -> map<Key, Value, 11, Hash, Equal> {
+    -> map<Key, Value, 11> {
     std::array<std::pair<Key, Value>, 11> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11)
-    -> map<Key, Value, 12, Hash, Equal> {
+    -> map<Key, Value, 12> {
     std::array<std::pair<Key, Value>, 12> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12)
-    -> map<Key, Value, 13, Hash, Equal> {
+    -> map<Key, Value, 13> {
     std::array<std::pair<Key, Value>, 13> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13)
-    -> map<Key, Value, 14, Hash, Equal> {
+    -> map<Key, Value, 14> {
     std::array<std::pair<Key, Value>, 14> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14)
-    -> map<Key, Value, 15, Hash, Equal> {
+    -> map<Key, Value, 15> {
     std::array<std::pair<Key, Value>, 15> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15)
-    -> map<Key, Value, 16, Hash, Equal> {
+    -> map<Key, Value, 16> {
     std::array<std::pair<Key, Value>, 16> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16)
-    -> map<Key, Value, 17, Hash, Equal> {
+    -> map<Key, Value, 17> {
     std::array<std::pair<Key, Value>, 17> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17)
-    -> map<Key, Value, 18, Hash, Equal> {
+    -> map<Key, Value, 18> {
     std::array<std::pair<Key, Value>, 18> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18)
-    -> map<Key, Value, 19, Hash, Equal> {
+    -> map<Key, Value, 19> {
     std::array<std::pair<Key, Value>, 19> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19)
-    -> map<Key, Value, 20, Hash, Equal> {
+    -> map<Key, Value, 20> {
     std::array<std::pair<Key, Value>, 20> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20)
-    -> map<Key, Value, 21, Hash, Equal> {
+    -> map<Key, Value, 21> {
     std::array<std::pair<Key, Value>, 21> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21)
-    -> map<Key, Value, 22, Hash, Equal> {
+    -> map<Key, Value, 22> {
     std::array<std::pair<Key, Value>, 22> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22)
-    -> map<Key, Value, 23, Hash, Equal> {
+    -> map<Key, Value, 23> {
     std::array<std::pair<Key, Value>, 23> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23)
-    -> map<Key, Value, 24, Hash, Equal> {
+    -> map<Key, Value, 24> {
     std::array<std::pair<Key, Value>, 24> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24)
-    -> map<Key, Value, 25, Hash, Equal> {
+    -> map<Key, Value, 25> {
     std::array<std::pair<Key, Value>, 25> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25)
-    -> map<Key, Value, 26, Hash, Equal> {
+    -> map<Key, Value, 26> {
     std::array<std::pair<Key, Value>, 26> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25, detail::braced_entry<Key, Value> a26)
-    -> map<Key, Value, 27, Hash, Equal> {
+    -> map<Key, Value, 27> {
     std::array<std::pair<Key, Value>, 27> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}, std::pair<Key, Value>{std::move(a26.key), std::move(a26.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25, detail::braced_entry<Key, Value> a26, detail::braced_entry<Key, Value> a27)
-    -> map<Key, Value, 28, Hash, Equal> {
+    -> map<Key, Value, 28> {
     std::array<std::pair<Key, Value>, 28> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}, std::pair<Key, Value>{std::move(a26.key), std::move(a26.value)}, std::pair<Key, Value>{std::move(a27.key), std::move(a27.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25, detail::braced_entry<Key, Value> a26, detail::braced_entry<Key, Value> a27, detail::braced_entry<Key, Value> a28)
-    -> map<Key, Value, 29, Hash, Equal> {
+    -> map<Key, Value, 29> {
     std::array<std::pair<Key, Value>, 29> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}, std::pair<Key, Value>{std::move(a26.key), std::move(a26.value)}, std::pair<Key, Value>{std::move(a27.key), std::move(a27.value)}, std::pair<Key, Value>{std::move(a28.key), std::move(a28.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25, detail::braced_entry<Key, Value> a26, detail::braced_entry<Key, Value> a27, detail::braced_entry<Key, Value> a28, detail::braced_entry<Key, Value> a29)
-    -> map<Key, Value, 30, Hash, Equal> {
+    -> map<Key, Value, 30> {
     std::array<std::pair<Key, Value>, 30> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}, std::pair<Key, Value>{std::move(a26.key), std::move(a26.value)}, std::pair<Key, Value>{std::move(a27.key), std::move(a27.value)}, std::pair<Key, Value>{std::move(a28.key), std::move(a28.value)}, std::pair<Key, Value>{std::move(a29.key), std::move(a29.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25, detail::braced_entry<Key, Value> a26, detail::braced_entry<Key, Value> a27, detail::braced_entry<Key, Value> a28, detail::braced_entry<Key, Value> a29, detail::braced_entry<Key, Value> a30)
-    -> map<Key, Value, 31, Hash, Equal> {
+    -> map<Key, Value, 31> {
     std::array<std::pair<Key, Value>, 31> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}, std::pair<Key, Value>{std::move(a26.key), std::move(a26.value)}, std::pair<Key, Value>{std::move(a27.key), std::move(a27.value)}, std::pair<Key, Value>{std::move(a28.key), std::move(a28.value)}, std::pair<Key, Value>{std::move(a29.key), std::move(a29.value)}, std::pair<Key, Value>{std::move(a30.key), std::move(a30.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
-template <class Key, class Value, class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
+template <class Key, class Value>
 constexpr auto make_map(detail::braced_entry<Key, Value> a0, detail::braced_entry<Key, Value> a1, detail::braced_entry<Key, Value> a2, detail::braced_entry<Key, Value> a3, detail::braced_entry<Key, Value> a4, detail::braced_entry<Key, Value> a5, detail::braced_entry<Key, Value> a6, detail::braced_entry<Key, Value> a7, detail::braced_entry<Key, Value> a8, detail::braced_entry<Key, Value> a9, detail::braced_entry<Key, Value> a10, detail::braced_entry<Key, Value> a11, detail::braced_entry<Key, Value> a12, detail::braced_entry<Key, Value> a13, detail::braced_entry<Key, Value> a14, detail::braced_entry<Key, Value> a15, detail::braced_entry<Key, Value> a16, detail::braced_entry<Key, Value> a17, detail::braced_entry<Key, Value> a18, detail::braced_entry<Key, Value> a19, detail::braced_entry<Key, Value> a20, detail::braced_entry<Key, Value> a21, detail::braced_entry<Key, Value> a22, detail::braced_entry<Key, Value> a23, detail::braced_entry<Key, Value> a24, detail::braced_entry<Key, Value> a25, detail::braced_entry<Key, Value> a26, detail::braced_entry<Key, Value> a27, detail::braced_entry<Key, Value> a28, detail::braced_entry<Key, Value> a29, detail::braced_entry<Key, Value> a30, detail::braced_entry<Key, Value> a31)
-    -> map<Key, Value, 32, Hash, Equal> {
+    -> map<Key, Value, 32> {
     std::array<std::pair<Key, Value>, 32> items{std::pair<Key, Value>{std::move(a0.key), std::move(a0.value)}, std::pair<Key, Value>{std::move(a1.key), std::move(a1.value)}, std::pair<Key, Value>{std::move(a2.key), std::move(a2.value)}, std::pair<Key, Value>{std::move(a3.key), std::move(a3.value)}, std::pair<Key, Value>{std::move(a4.key), std::move(a4.value)}, std::pair<Key, Value>{std::move(a5.key), std::move(a5.value)}, std::pair<Key, Value>{std::move(a6.key), std::move(a6.value)}, std::pair<Key, Value>{std::move(a7.key), std::move(a7.value)}, std::pair<Key, Value>{std::move(a8.key), std::move(a8.value)}, std::pair<Key, Value>{std::move(a9.key), std::move(a9.value)}, std::pair<Key, Value>{std::move(a10.key), std::move(a10.value)}, std::pair<Key, Value>{std::move(a11.key), std::move(a11.value)}, std::pair<Key, Value>{std::move(a12.key), std::move(a12.value)}, std::pair<Key, Value>{std::move(a13.key), std::move(a13.value)}, std::pair<Key, Value>{std::move(a14.key), std::move(a14.value)}, std::pair<Key, Value>{std::move(a15.key), std::move(a15.value)}, std::pair<Key, Value>{std::move(a16.key), std::move(a16.value)}, std::pair<Key, Value>{std::move(a17.key), std::move(a17.value)}, std::pair<Key, Value>{std::move(a18.key), std::move(a18.value)}, std::pair<Key, Value>{std::move(a19.key), std::move(a19.value)}, std::pair<Key, Value>{std::move(a20.key), std::move(a20.value)}, std::pair<Key, Value>{std::move(a21.key), std::move(a21.value)}, std::pair<Key, Value>{std::move(a22.key), std::move(a22.value)}, std::pair<Key, Value>{std::move(a23.key), std::move(a23.value)}, std::pair<Key, Value>{std::move(a24.key), std::move(a24.value)}, std::pair<Key, Value>{std::move(a25.key), std::move(a25.value)}, std::pair<Key, Value>{std::move(a26.key), std::move(a26.value)}, std::pair<Key, Value>{std::move(a27.key), std::move(a27.value)}, std::pair<Key, Value>{std::move(a28.key), std::move(a28.value)}, std::pair<Key, Value>{std::move(a29.key), std::move(a29.value)}, std::pair<Key, Value>{std::move(a30.key), std::move(a30.value)}, std::pair<Key, Value>{std::move(a31.key), std::move(a31.value)}};
-    return make_map<Key, Value, Hash, Equal>(std::move(items));
+    return make_map<Key, Value>(std::move(items));
 }
 
 } // namespace tessera

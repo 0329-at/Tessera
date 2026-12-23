@@ -367,14 +367,8 @@ bool validate_misses(const Table& table, const auto& keys) {
 void print_memory_report() {
     const auto& ct = compile_time_tables<N>{};
     std::printf("\n=== storage and correctness, N=%zu ===\n", N);
-    std::printf("tessera<int>: object=%zu entries=%zu metadata=%zu buckets=%zu bucket_word_bytes=%zu\n",
-                sizeof(ct.tessera_int), sizeof(ct.tessera_int.entries_),
-                sizeof(ct.tessera_int) - sizeof(ct.tessera_int.entries_),
-                ct.tessera_int.bucket_words_.size(), sizeof(decltype(ct.tessera_int)::bucket_word_type));
-    std::printf("tessera<string16>: object=%zu entries=%zu metadata=%zu buckets=%zu bucket_word_bytes=%zu\n",
-                sizeof(ct.tessera_string), sizeof(ct.tessera_string.entries_),
-                sizeof(ct.tessera_string) - sizeof(ct.tessera_string.entries_),
-                ct.tessera_string.bucket_words_.size(), sizeof(decltype(ct.tessera_string)::bucket_word_type));
+    std::printf("tessera<int>: object=%zu\n", sizeof(ct.tessera_int));
+    std::printf("tessera<string16>: object=%zu\n", sizeof(ct.tessera_string));
 #if TESSERA_BENCH_WITH_FROZEN
     std::printf("frozen<int>: object=%zu; frozen<string16>: object=%zu\n",
                 sizeof(ct.frozen_int), sizeof(ct.frozen_string));

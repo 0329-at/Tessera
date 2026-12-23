@@ -34,8 +34,7 @@ This guide starts with usage and the design behind it. The [API quick reference]
   - [Construction](#construction)
   - [Capacity and iteration](#capacity-and-iteration)
   - [Lookup](#lookup)
-  - [Prehashed lookup](#prehashed-lookup)
-  - [Policies and equality](#policies-and-equality)
+  - [Equality](#equality)
 - [Common pitfalls](#common-pitfalls)
 - [Building and testing](#building-and-testing)
 - [Project layout](#project-layout)
@@ -106,10 +105,7 @@ constexpr auto http = tessera::make_map<std::string_view, int>(
 
 static_assert(http.at("OK"sv) == 200);
 static_assert(http.find("TEAPOT"sv) == http.end());
-
-// Repeated queries can reuse a prehashed token; the full Key is still checked.
-constexpr auto not_found_hash = http.hash_for("NOT FOUND"sv);
-static_assert(http.at("NOT FOUND"sv, not_found_hash) == 404);
+static_assert(http.contains("CREATED"sv));
 ```
 
 The map is built during constant evaluation because `http` is `constexpr`. The same factory and lookup functions also work at runtime; the map itself never changes.
@@ -163,51 +159,25 @@ endpoint find_route(std::string_view request)
 }
 ```
 
-### A map as a non-type template parameter
+### One map, no configuration
 
-When Key and Value are structural types, the map itself can be a template argument. Compile-time code can then index the same solved map without naming it globally.
-
-```cpp
-inline constexpr auto route_ids = tessera::make_map<int, int>(
-    {1, 100}, {2, 101}, {4, 104}, {5, 105});
-
-template <auto Routes>
-consteval int route_id(int path)
-{
-    const auto it = Routes.find(path);
-    return it == Routes.end() ? -1 : it->second;
-}
-
-static_assert(route_id<route_ids>(4) == 104);
-static_assert(route_id<route_ids>(9) == -1);
-```
-
-### Cached prehashed queries
-
-For a hot query whose hash is expensive, cache `hash_for(query)` and pass the opaque token to the lookup. The token saves the user hash only; bucket solving, Bloom filtering, and Key verification still happen.
-
-```cpp
-constexpr auto token = routes.hash_for("/health"sv);
-static_assert(routes.contains("/health"sv, token));
-```
+`Key`, `Value`, and `N` are the only template arguments. Hashing, equality, probe layout, memory layout, and the table seed are chosen by the library. A key type needs only a `constexpr` `std::hash` specialization (or one of the built-in types) and equality; there is no hasher, comparator, allocator, or tuning parameter to supply.
 
 ## Design notes
 
 ### Types and constraints
 
-`tessera::map<Key, Value, N, Hash, Equal>` is immutable and has no default constructor. `N` is the exact number of entries.
+`tessera::map<Key, Value, N>` is immutable and has no default constructor. `N` is the exact number of entries. Its storage is private; construct instances with `make_map`.
 
 | Property | Behavior |
 |----------|----------|
 | Entries | `N` unique Keys; duplicate Keys are rejected |
+| Supported Keys | integers, enums, `std::string`, `std::string_view`, and types with a constexpr `std::hash` |
 | Iteration | perfect-hash slot order, not insertion order; may differ for a different key set |
 | Mutation | none; `iterator` is `const_iterator` |
-| Storage | three public data members: `entries_`, `bucket_words_`, `seed_` |
 | Allocation | none during lookup or runtime construction; all arrays live inside the object |
-| NTTP | usable as `template<auto Map>` when Key and Value are structural |
-| Layout determinism | the same key set and policies produce the same layout independent of input order |
-
-The public data members exist because a structural type must expose its data. Construct instances with `make_map` and treat those members as read-only implementation details.
+| Layout determinism | the same key set produces the same layout independent of input order |
+| Copy | default copy/move semantics; copy an existing map to keep the same layout |
 
 ### The compile-time solver
 
@@ -243,27 +213,29 @@ The Bloom mask is the OR of one hash-derived bit for every Key in the bucket. An
 
 ### Layout and memory
 
-| Member | Contents |
-|--------|----------|
-| `entries_` | `std::array<std::pair<Key, Value>, N>`, indexed directly by the solved slot |
-| `bucket_words_` | N packed records: cyclic displacement plus Bloom mask |
-| `seed_` | the odd 64-bit multiplier selected at compile time |
+The layout is private. For explanation, its three parts are:
 
-For `N <= 65536`, a bucket word is `uint32_t`: `bit_width(N - 1)` displacement bits followed by a 16-bit Bloom mask. Above that, it becomes `uint64_t` with a 32-bit Bloom mask. `bucket_count()` is always `N`.
+| Part | Contents |
+|------|----------|
+| entries | `std::array<std::pair<Key, Value>, N>`, indexed directly by the solved slot |
+| bucket words | N packed records: cyclic displacement plus Bloom mask |
+| seed | the odd 64-bit multiplier selected at compile time |
+
+For `N <= 65536`, a bucket word is `uint32_t`: `bit_width(N - 1)` displacement bits followed by a 16-bit Bloom mask. Above that, it becomes `uint64_t` with a 32-bit Bloom mask. There are always `N` bucket words.
 
 ```text
 bucket word, N <= 65536:  [ displacement (<= 16 bits) | Bloom mask (16 bits) ]
 bucket word, N >  65536:  [ displacement (up to 32 bits) | Bloom mask (32 bits) ]
 ```
 
-`sizeof(map)` is `sizeof(entries_) + sizeof(bucket_words_) + 8` plus alignment padding, excluding any heap owned by Key/Value. There is no global rank array, no empty slot, and no side table. Even the per-bucket metadata is read only once: the same word supplies the displacement and the Bloom filter.
+`sizeof(map)` is `sizeof(entries) + sizeof(bucket words) + 8` plus alignment padding, excluding any heap owned by Key/Value. There is no global rank array, no empty slot, and no side table. Even the per-bucket metadata is read only once: the same word supplies the displacement and the Bloom filter.
 
 ### Cost and limits
 
 - **Compile time is solving time.** One seed attempt is O(N); a multi-key bucket's displacement scan is O(N) per bucket in the worst case, so a table can take O(N²) attempts in the worst case. On the development machine (i7-4700MQ, GCC 16.2, `-O2 -DNDEBUG`), a single N=16384 table takes about 28 seconds. Use separate translation units for several large tables.
 - **Constant-evaluation budgets.** CMake raises them for tests and benchmarks: GCC `-fconstexpr-ops-limit=1000000000`, Clang `-fconstexpr-steps=1000000000`, MSVC `/constexpr:steps1000000000`. A consumer that builds large maps needs equivalent flags.
 - **Compile-time lookup is not guaranteed.** A runtime query still hashes and verifies the full Key. Only a constant query can be folded by the compiler.
-- **Hash quality matters.** Two different Keys with the same 64-bit table hash cannot be separated by changing the seed; construction fails with a `same 64-bit hash` diagnostic. Constant hashers are rejected rather than falling back to a runtime-probing table.
+- **Hash quality matters.** Two different Keys with the same 64-bit table hash cannot be separated by changing the seed; construction fails with a `same 64-bit hash` diagnostic. A user-defined Key relies on a constexpr `std::hash` specialization with good distribution.
 - **Standard baseline.** The library is C++23. It does not rely on C++26 constexpr exceptions or persistent constexpr allocation; GCC 16.2 still rejects persistent constexpr `std::vector` allocations.
 
 ## Performance
@@ -283,51 +255,52 @@ Hits improve by about **14%-41%** and misses by **26%-42%**. Full data, object s
 
 ## API quick reference
 
-`map` is the only container. All lookup and access functions are `const`; `const_iterator` is the iterator type of the underlying `std::array<value_type, N>`.
+`map` is the only public type besides the two exception classes. All lookup and access functions are `const`; `const_iterator` is the iterator type of the underlying `std::array<value_type, N>`.
 
 ### Construction
 
 ```cpp
+template <class Key, class Value, std::size_t N>
+class tessera::map;
+
 // 0 entries
-template <class Key, class Value, class Hash = ..., class Equal = ...>
-constexpr auto make_map() -> map<Key, Value, 0, Hash, Equal>;
+template <class Key, class Value>
+constexpr auto make_map() -> map<Key, Value, 0>;
 
 // 1-32 explicitly typed braced entries (one overload per arity)
-template <class Key, class Value, class Hash = ..., class Equal = ...>
+template <class Key, class Value>
 constexpr auto make_map(/* 1-32 braced entries */)
-    -> map<Key, Value, /*arity*/, Hash, Equal>;
+    -> map<Key, Value, /*arity*/>;
 
 // C array or std::array of std::pair<Key, Value>
-template <class Key, class Value, class Hash = ..., class Equal = ...,
-          std::size_t N>
+template <class Key, class Value, std::size_t N>
 constexpr auto make_map(const std::pair<Key, Value> (&items)[N])
-    -> map<Key, Value, N, Hash, Equal>;
+    -> map<Key, Value, N>;
 
-template <class Key, class Value, class Hash = ..., class Equal = ...,
-          std::size_t N>
+template <class Key, class Value, std::size_t N>
 constexpr auto make_map(std::array<std::pair<Key, Value>, N> items)
-    -> map<Key, Value, N, Hash, Equal>;
+    -> map<Key, Value, N>;
 ```
 
-C arrays are copied; std::array is passed by value, so lvalues are copied and rvalues moved. A pre-built `std::pair` cannot be passed as a braced argument; write explicit `{Key, Value}` entries or pass an array. Custom policies go after Key and Value:
+C arrays are copied; `std::array` is passed by value, so lvalues are copied and rvalues moved. A pre-built `std::pair` cannot be passed as a braced argument; write explicit `{Key, Value}` entries or pass an array. `map` has no public constructor: all instances come from `make_map`.
 
 ```cpp
-auto table = tessera::make_map<Key, Value, MyHash, MyEqual>(items);
+constexpr auto one = tessera::make_map<int, int>({1, 10});
+constexpr std::array two_items{std::pair{1, 10}, std::pair{2, 20}};
+constexpr auto two = tessera::make_map(two_items);
+constexpr auto empty = tessera::make_map<int, int>();
 ```
-
-`map` also has a public constructor taking its three solved arrays. That constructor is an implementation detail of `make_map`; users do not construct the arrays by hand.
 
 ### Capacity and iteration
 
 ```cpp
-static constexpr size_type size() noexcept;          // == N
-static constexpr bool empty() noexcept;              // N == 0
-static constexpr size_type bucket_count() noexcept;  // == N
-constexpr const_iterator begin() const noexcept;
-constexpr const_iterator end() const noexcept;       // plus cbegin/cend
+static constexpr size_type size() noexcept;     // == N
+static constexpr bool empty() noexcept;         // N == 0
+constexpr const_iterator begin() const noexcept; // also end
+constexpr const_iterator cbegin() const noexcept; // also cend
 ```
 
-`begin()` and `end()` traverse `entries_` in slot order. There is no insertion, erase, rehash, or mutable iterator.
+`begin()` and `end()` traverse the map in slot order. There is no insertion, erase, rehash, or mutable iterator.
 
 ### Lookup
 
@@ -335,7 +308,7 @@ constexpr const_iterator end() const noexcept;       // plus cbegin/cend
 constexpr const_iterator find(const key_type& key) const noexcept(...);
 
 template <class Query>
-constexpr const_iterator find(const Query& query) const noexcept(...);  // heterogeneous
+constexpr const_iterator find(const Query& query) const noexcept(...);  // transparent
 
 constexpr bool contains(const key_type& key) const noexcept(...);
 constexpr size_type count(const key_type& key) const noexcept(...);
@@ -346,41 +319,16 @@ constexpr const Value& operator[](const key_type& key) const noexcept(...);
 
 `contains` returns `find(key) != end()`; `count` returns 0 or 1. `at` throws `tessera::out_of_range` when the Key is absent. `operator[]` requires the Key to be present; for an absent Key it is undefined behavior—it does not insert.
 
-The `find`, `contains`, `count`, and `at` overload families also accept a transparent Query when the Hash and Equal policies accept it. The exception is `operator[]`, which has only the `key_type` overload.
+The `find`, `contains`, `count`, and `at` overload families also accept a transparent `Query` such as a string literal or `std::string` for a string-keyed map. `operator[]` has only the `key_type` overload.
 
 ```cpp
-constexpr auto found = table.find(query);       // key or transparent Query
-constexpr bool present = table.contains(query); // same overload set
+constexpr auto found = table.find(query);
+constexpr bool present = table.contains(query);
 constexpr auto n = table.count(query);          // 0 or 1
 constexpr const Value& v = table.at(query);     // throws out_of_range
 ```
 
-### Prehashed lookup
-
-```cpp
-template <class Query>
-static constexpr hashed_key hash_for(const Query& query) noexcept(...);
-```
-
-`hashed_key` is an 8-byte opaque type; it cannot be constructed from an integer. Pass it after the Query to `find`, `contains`, `count`, or `at`:
-
-```cpp
-const auto token = table.hash_for(query);
-auto it = table.find(query, token);
-```
-
-The token caches the user hash only. The seed multiply, bucket lookup, Bloom filter, and full Key verification still run. The precondition is that the token came from `hash_for` on an equal query for a map with the same Key, Hash, and N. A wrong token can only cause a miss; it cannot return an entry whose stored Key differs from the query. `operator[]` has no token overload.
-
-### Policies and equality
-
-```cpp
-template <class Key, class Value, std::size_t N,
-          class Hash = detail::default_hash<Key>,
-          class Equal = std::equal_to<>>
-class tessera::map;
-```
-
-`Hash` and `Equal` must be empty, default-constructible, and `noexcept`-invocable for every accepted Query. The default Hash supports integers, enums, `std::string_view`, and `std::string`; other types fall back to `std::hash` (whose constexpr availability is implementation-defined). Default integer and enum hashes go straight into the seed multiply. A custom Hash that returns at least 64 bits and already avalanches can set `static constexpr bool is_avalanching = true` or `using is_avalanching = void;` to skip one MUM normalization.
+### Equality
 
 `operator==` compares the key/value mapping and does not require equal slot layouts:
 
@@ -393,11 +341,10 @@ static_assert(a == b);
 ## Common pitfalls
 
 1. **Large maps need a constant-evaluation budget.** N=16384 is not free (about 28 seconds here), and the default compiler limits are lower than the ones CMake uses for tests. Split large maps into separate translation units and raise `-fconstexpr-ops-limit` / `-fconstexpr-steps` / `/constexpr:steps` as needed.
-2. **Different keys must not share a 64-bit table hash.** A constant, low-entropy hasher cannot be repaired by a seed search. The builder reports `tessera::construction_error` (or a compile error inside `constexpr`); supply a stronger constexpr Hash. Duplicate keys are reported separately.
+2. **Different keys must not share a 64-bit table hash.** The builder reports `tessera::construction_error` (or a compile error inside `constexpr`); duplicate keys are reported separately. For a user-defined key, provide a well-distributed constexpr `std::hash` specialization and `operator==`.
 3. **`operator[]` is unchecked.** An absent Key is undefined behavior; use `at` to throw `out_of_range` or `find` to test presence. There is no insertion path.
-4. **A token is bound to its map type and an equal query.** `hash_for` is not a global hash function. A token from a different Hash, N, or a non-equal query may miss; it will never return a mismatched Key.
-5. **`N` is part of the type.** There is no grow/shrink operation. `map<K, V, 3>` and `map<K, V, 4>` are unrelated types. For NTTP use, both Key and Value must be structural.
-6. **Iteration is in slot order.** Do not depend on insertion order; two maps with the same keys may have different orders even though `operator==` considers them equal.
+4. **`N` is part of the type.** There is no grow/shrink operation. `map<K, V, 3>` and `map<K, V, 4>` are unrelated types.
+5. **Iteration is in slot order.** Do not depend on insertion order; two maps with the same keys may have different orders even though `operator==` considers them equal.
 
 ## Building and testing
 
@@ -420,7 +367,7 @@ cmake --build build/bench --target tessera_scenarios_256 --parallel 4
 ./build/bench/tessera_scenarios_256 --benchmark_min_time=0.12s --benchmark_repetitions=5
 ```
 
-[CI](.github/workflows/ci.yml) runs GCC 14 and Clang 18 tests on Ubuntu, MSVC tests and demo on Windows, and a Google Benchmark smoke job. The tests cover constexpr and runtime lookup, 1-32 braced entries, arrays and empty maps, duplicate keys, transparent queries, custom Hash/Equal, tokens, NTTPs, owning `std::string`, move-only values, byte-wise long-string hashing, and exact layout invariants (every Key has a unique slot, all slots are covered, bucket words decode correctly). `xmake.lua` is available for quick local iteration; CMake is the canonical entry point.
+[CI](.github/workflows/ci.yml) runs GCC 14 and Clang 18 tests on Ubuntu, MSVC tests and demo on Windows, and a Google Benchmark smoke job. The tests cover constexpr and runtime lookup, 1-32 braced entries, arrays and empty maps, duplicate keys, hash-collision diagnostics, transparent queries, owning `std::string`, move-only values, byte-wise long-string hashing, and lookup coverage of every slot. `xmake.lua` is available for quick local iteration; CMake is the canonical entry point.
 
 The benchmark record is [benchmarks/RESULTS.md](benchmarks/RESULTS.md), with a research note in [docs/compile-time-perfect-hash-research.md](docs/compile-time-perfect-hash-research.md); both are currently in Chinese.
 

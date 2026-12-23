@@ -115,5 +115,5 @@ jobs:
         run: cmake --build build/bench --target tessera_bench_1024 tessera_scenarios_256 --parallel 2
       - name: Run synthetic smoke
         run: ./build/bench/tessera_bench_1024 --benchmark_filter='^tessera/' --benchmark_min_time=0.01s --benchmark_repetitions=1
-      - name: Run scenario and prehashed-token smoke
-        run: ./build/bench/tessera_scenarios_256 --benchmark_filter='^tessera(_prehashed)?/(rest_url|uuid36)/hit$' --benchmark_min_time=0.01s --benchmark_repetitions=1
+      - name: Run scenario smoke
+        run: ./build/bench/tessera_scenarios_256 --benchmark_filter='^tessera/(rest_url|uuid36)/hit$' --benchmark_min_time=0.01s --benchmark_repetitions=1

@@ -34,7 +34,6 @@ static_assert(api.contains("POST /users"));            // heterogeneous const ch
 static_assert(api.find("PATCH /users/42"sv) == api.end()); // never assumes a hit
 
 // Arrays of std::pair remain the natural spelling when entries are data.
-// An integer-keyed map also serves as a structural non-type template argument.
 inline constexpr auto route_ids = tessera::make_map(std::array{
     std::pair{1, 100},
     std::pair{2, 101},
@@ -42,13 +41,12 @@ inline constexpr auto route_ids = tessera::make_map(std::array{
     std::pair{5, 105},
 });
 
-template <auto Routes>
-consteval std::int32_t route_id(std::int32_t path) {
-    const auto it = Routes.find(path);
-    return it == Routes.end() ? -1 : it->second;
+consteval std::int32_t route_id(const auto& routes, std::int32_t path) {
+    const auto it = routes.find(path);
+    return it == routes.end() ? -1 : it->second;
 }
-static_assert(route_id<route_ids>(4) == 104);
-static_assert(route_id<route_ids>(9) == -1);
+static_assert(route_id(route_ids, 4) == 104);
+static_assert(route_id(route_ids, 9) == -1);
 
 int main() {
     std::print("HTTP status: CREATED -> {}\n", http_status.at("CREATED"sv));
@@ -65,7 +63,7 @@ int main() {
 
     const std::string key = "POST /users"; // owning query type; lookup does not allocate
     std::print("\napi.at(std::string) -> {}\n", api.at(key).handler);
-    std::print("route_id<route_ids>(4) -> {}\n", route_id<route_ids>(4));
+    std::print("route_id(route_ids, 4) -> {}\n", route_id(route_ids, 4));
     const auto status_copy = http_status;
     std::print("http_status == its copy: {}\n", http_status == status_copy ? "yes" : "no");
     std::print("stored entries: {}\n", http_status.size() + api.size() + route_ids.size());
