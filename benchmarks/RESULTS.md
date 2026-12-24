@@ -1,85 +1,60 @@
-# 基准结果与优化记录
+# 基准结果
 
-当前代码是**编译期最小完美哈希**后端：种子、桶位移和槽位布局全部在常量求值中求解，运行时没有探测循环。下面的数字是这次重构的本地配对结果；旧的分组指纹后端的完整记录见 Git 历史（基线提交 `ccdc97d`）。
+当前实现是 **CHD（compress, hash, displace）编译期最小完美哈希**：`make_map` 在常量求值里完成分桶、位移搜索与打包，运行期只做一次 hash、一次种子乘法、一次 bucket word 读取、一次乘法加法算出槽位，再加完整 Key 校验。本文只记录当前实现的数据。
 
-**环境**：Intel Core i7-4700MQ（4 核 8 线程，2.40 GHz，L3 6 MiB），Windows x64；GCC 16.2.0 MinGW-w64，`-O2 -DNDEBUG`。共享移动 CPU，绝对时间随频率和后台负载漂移；因此这里比较的是同进程、交替顺序的旧/新差异，而不是跨进程绝对值。
+**环境**：Intel Core i7-4700MQ（4 核 8 线程，2.40 GHz，L1 32 KiB / L2 256 KiB / L3 6 MiB），Windows x64；GCC 16.2.0 MinGW-w64，`-O2`。共享移动 CPU，绝对时间随频率与后台负载漂移；因此只比较同进程、交替顺序的差异，跨机器不可直接比。
 
-## 1. 旧分组指纹 vs 新完美哈希（2026-12-23）
+## 1. 真实数据集
 
-测量对象是两张相同键集的表：旧后端（逐组 16 lane 指纹、dense rank、三角探测）和新后端（`N` 个桶、`N` 个槽、`bucket_words_` Bloom 位图）。配对程序把旧头文件的命名空间隔离后，在同一二进制中实例化旧/新 `map`；两者使用完全相同的查询向量。每次测 200 万/100 万/40 万次查询（N=1024/4096/16384），预热后最多 7 轮交替，取每组的中位数。命中与未命中分开测；未命中查询保证不存在。
+`benchmarks/tessera_datasets.cpp`：元素（92 个 1~2 字符键，符号 → 标准原子量）、密码子（64 个 3 字符键 → 氨基酸）、股票代码（135 个 1~5 字符键 → 股价，价格为示意样本值）。Google Benchmark，三轮取最小，ns/query：
 
-**ns / 查询；中位数；括号是相对旧后端的改善。**
+| 数据集 | | tessera | frozen | unordered_dense | std::unordered_map | std::map |
+|---|---|---:|---:|---:|---:|---:|
+| elements | hit | 10.10 | **9.01** | 12.45 | 25.26 | 34.70 |
+| elements | miss | 7.07 | **4.61** | 7.20 | 19.71 | 22.72 |
+| codons | hit | **8.59** | 12.02 | 12.89 | 27.59 | 36.38 |
+| codons | miss | 6.83 | **6.55** | 7.38 | 23.34 | 29.69 |
+| tickers | hit | **8.86** | 11.70 | 13.31 | 27.07 | 42.04 |
+| tickers | miss | 5.70 | **4.76** | 6.96 | 21.90 | 26.06 |
 
-| N | Key | 流量 | 旧：分组指纹 | 新：完美哈希 | 变化 |
-|---:|---|---|---:|---:|---:|
-| 1024 | `uint64_t` | hit | 5.55 | 3.28 | −41.0% |
-| 1024 | `uint64_t` | miss | 4.01 | 2.33 | −41.8% |
-| 1024 | 16 B `string_view` | hit | 10.24 | 7.20 | −29.7% |
-| 1024 | 16 B `string_view` | miss | 6.51 | 3.75 | −42.4% |
-| 4096 | `uint64_t` | hit | 5.17 | 3.74 | −27.7% |
-| 4096 | `uint64_t` | miss | 3.41 | 2.49 | −26.8% |
-| 4096 | 16 B `string_view` | hit | 11.53 | 8.53 | −26.0% |
-| 4096 | 16 B `string_view` | miss | 6.97 | 4.40 | −36.8% |
-| 16384 | `uint64_t` | hit | 6.49 | 5.58 | −14.1% |
-| 16384 | `uint64_t` | miss | 3.78 | 2.66 | −29.4% |
-| 16384 | 16 B `string_view` | hit | 18.32 | 14.66 | −20.0% |
-| 16384 | 16 B `string_view` | miss | 9.56 | 7.08 | −25.9% |
+hit 路径上 Tessera 在两个较大的词汇表上领先 24~29%，92 个元素的表上比 frozen 慢 12%。miss 路径上全面落后于 frozen，而且这是**结构性的**：frozen 的表是 2 的幂、带空槽（`storage_size = next_highest_power_of_two(N)`），它的 `find` 里 `if (it != items_.end() && equal(...))` —— 缺键算出的位置落在未用尾部时连 Key 都不比。minimal 表没有这个尾部，每次缺键都必须读一次 entry 再用完整 Key 比较拒掉。frozen 付出的代价是体积（见第 3 节）。
 
-读数：
+## 2. 合成基准
 
-- 两种 Key、三种规模、命中/未命中共 12 个单元全部改善；命中 −14.1% 到 −41.0%，未命中 −25.9% 到 −42.4%。这里没有把未命中换成「先猜命中」：每条 miss 都经过 Bloom 位（可能 false positive）并最终以完整 Key 比较证明不存在。
-- 新命中路径：用户哈希 → 一个奇数 64 位种子乘法 → 高位取桶、低位取 base（N 为 2 的幂时是移位/fast-range）→ 读取一个 32 位 bucket word → Bloom 位测试（命中必过）→ 循环加法 → `entries_[slot]` → 完整 Key 比较。没有组指纹 SIMD、rank 数组或探测循环。
-- 新未命中路径：同一个 bucket word 的 Bloom 位通常直接拒绝；不读取 entries。空桶的 Bloom 位图是 0，永远拒绝。Bloom 的 false positive 只多一次 entries 访问和完整 Key 比较。
-- 性能结论只针对这一本地配对微基准。四库场景套件中 `unordered_dense` 仍是重要对照，不能把上表的结论外推成「所有数据集都最快」。旧版完整多库表已存档在 Git 历史，不与本次数据混算。
+`benchmarks/tessera_benchmarks.cpp`，N=1024，均匀 hit/miss 流量，ns/query：
 
-### 对象大小
+| 键 | hit | miss |
+|---|---:|---:|
+| `uint32_t` | 2.54 | 2.33 |
+| 16 字节 `string_view` | 8.73 | 7.15 |
 
-字节数（完整 `sizeof(map)`，Key 类型如列所示）：
+字符串键的额外成本在 hash：≤16 字节的键走一次 MUM，17~144 字节走独立 16 字节块 + 一次 MUM，更长走流式 XXH64。
 
-| N | Key | 旧分组指纹 | 新完美哈希 | 减少 |
-|---:|---|---:|---:|---:|
-| 1024 | `uint64_t` | 22528 | 20488 | 9.1% |
-| 1024 | `string_view` | 30720 | 28680 | 6.6% |
-| 4096 | `uint64_t` | 82944 | 81928 | 1.2% |
-| 4096 | `string_view` | 115712 | 114696 | 0.9% |
-| 16384 | `uint64_t` | 331776 | 327688 | 1.2% |
-| 16384 | `string_view` | 462848 | 458760 | 0.9% |
+## 3. 对象大小
 
-对 N≤65536，新布局的元数据是 N 个 32 位 bucket word（位移 + 16 位 Bloom 位图）加一个 8 字节 seed，即 `4N+8` 字节；N>65536 时 bucket word 为 64 位及 32 位 Bloom 位图。Google Benchmark 的 storage 输出还显示 N=1024 的整数表（32 位 Key）从 14336 B 降到 12296 B。没有全局 rank 表。
+N=1024，完整 `sizeof(map)`：
 
-## 2. 编译期求解的成本
+| 键 | tessera | frozen | unordered_dense（对象 + 索引） |
+|---|---:|---:|---:|
+| `int` → `int` | 9224 | 24584 | 19520 |
+| 16 字节 `string_view` → `int` | 25608 | 40968 | 35904 |
 
-- 一次种子尝试：N 次哈希（只做一次并缓存）→ 计数排序分桶 → 桶内 base 查重 → 按桶大小降序放置。单键桶用**后继并查集**找下一个空槽，跳过原先需要扫描的整段线性位移；多键桶从 `d=0` 扫描循环位移。最后成功时才把 `entries_` 重排并压缩编码 bucket words。
-- 同一组随机测试中，新单乘子种子族在 N=64/256/1024/4096/16384 上通常第 0–2 次尝试成功（旧的两路加法 salt 族在 N=16384 偶尔需要上百次）。实现上限 256 次；失败后能区分重复 Key 与不同 Key 共用同一 64 位哈希。
-- 本机 GCC 16.2 `-O2 -fconstexpr-ops-limit=1000000000`，单个 16384 键整数表（含生成 16K 表项的编译输出）约 28.2 s；同条件的旧分组后端约 25.8 s。求解时间和编译内存是本次重构明确支付的代价，不宣称越快越好；可用拆分翻译单元或调整编译器 constexpr 限制。
-- 这个数字是完整编译时间，并不全是搜索本身；GCC 的常量求值执行器、生成大对象与优化 lookup 都计入其中。
+Tessera 的元数据是 `Buckets * sizeof(bucket word) + 8`，默认 `Buckets` 取最接近 N/3 的 2 的幂（这里 256），bucket word 装 `bit_width(N-1)` 位 offset 与 8 位 multiplier，元素类型取装得下的最小者。
 
-### 最近一轮优化（2026-12-23）
+## 4. 编译期成本
 
-在上表的新完美哈希基础上又移除了两处运行时哈希工作：
+建表是常量求值，它就是编译时间的主体：大表在 `-O0` 与 `-O2` 下耗时几乎相同。单张 16384 键整数表实测 **17 s**，其中 16384 次 `table_hash` 只占 1.6 s，其余是求解器的数据搬运 —— 这也是为什么 scratch 缓冲用定长数组而不是 `std::vector`（常量求值里快约 1.6 倍）。
 
-- **默认整数/枚举哈希直接进入种子乘法**：给默认的整数与枚举 hasher 声明 `is_avalanching`，`table_hash` 不再先做一遍 MUM 归一化；`hash * seed_` 同时完成混合与高位/低位 split。相对上一版，整数命中在 N=1024 约 3.8→3.3 ns、N=4096 约 4.2→3.7 ns。自定义未声明 `is_avalanching` 的 hasher 仍保留 MUM 归一化。
-- **16 B 字符串哈希只做一次 128 位 MUM**：长度恰为 16 时两个 64 位 word 不重叠、正好覆盖全部字节；不再做原先内外两层 MUM。相对上一版，string16 命中 N=1024 约 8.2→7.2 ns，N=4096 约 9.7→8.5 ns，N=16384 约 16.1→14.7 ns。8–15 B 仍走重叠首尾 word + 长度 salt。
+大表需要放宽常量求值额度：GCC `-fconstexpr-ops-limit`、Clang `-fconstexpr-steps`、MSVC `/constexpr:steps`。不可行的配置（桶数过少）会在数秒内以 work budget 耗尽报错，而不是把额度烧光。
 
-试过并淘汰（保留测量结论，不留在代码里）：
+## 5. 复现
 
-- **2-bit Bloom**：理论误放行率降至约 1/256，但每个命中也多几条移位/比较；同环境 A/B 中 1024 的整数命中从约 3.2 升到 3.7 ns，字符串 miss 也变差，整体淘汰。
-- **best-of-8 种子评分**：对 N=1024 的 20 个 seed 计 Bloom 位图 popcount，分数只在约 985–1004 间波动（N=1024，总 popcount 期望约 0.63N），实际 lookup A/B 无稳定改善；候选×8 让测试编译达到 98 秒，淘汰，保留第一个成功 seed。
-- **C++26 探测**：GCC 16.2 `-std=c++26` 支持 `__cpp_constexpr_exceptions`，但仍拒绝把 `std::vector` 的 new 结果提升为 constexpr 持久对象；这个求解器用固定大小 constexpr 数组即可，不依赖尚未实现的持久分配。标准仍保持 C++23 以兼容现有 CI 编译器。
+```bash
+cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DTESSERA_BUILD_TESTS=OFF -DTESSERA_BUILD_DEMO=OFF -DTESSERA_BUILD_BENCHMARKS=ON
+cmake --build build/bench --target tessera_datasets tessera_bench_1024 --parallel 4
+./build/bench/tessera_datasets
+./build/bench/tessera_bench_1024 --benchmark_filter='^tessera/'
+```
 
-## 3. 设计取舍
-
-- 种子只有一个奇数 64 位乘子：`mixed = hash * seed_`。这不是任意选取的「扰动」；它在高位和低位各给一个独立 lane，而且只需一条 64 位乘法指令。此前的版本用两条 32 位乘法加常量 salt，实测每个命中慢约 1–2 ns，被淘汰。默认整数/枚举的 raw 值直接乘 seed；默认字符串先用短/中/长路径哈希，再乘 seed。
-- 桶数等于 N、表槽数也等于 N：`slot` 直接是 `entries_` 下标。没有 CHD 的 rank 位图；缺键验证靠 Bloom 位加完整 Key 比较。
-- 每个桶记录 32/64 位：低位移、剩余位放该桶成员指纹的 Bloom OR 位图。Bloom 位图让多键桶也能在访问 entries 前过滤绝大多数缺键，而且一次 bucket word 读取完成位移与过滤两个用途。
-- 未采用：更大的 `bucket_count`（更多位移内存、运行时不变）、二次位移 (d1,d2)（多一次乘法）、为每个桶保存多个 8 位指纹 tag（对多键桶要 wildcard，过滤弱于 Bloom OR）、以及早先的「无 Bloom」布局（N≥4096 时未命中会频繁读 entries，明显回退）。
-
-## 4. 复现
-
-- 场景/四库 Google Benchmark：`benchmarks/tessera_scenarios.cpp`、`benchmarks/tessera_benchmarks.cpp`，构建方式见 README。它们默认打印对象、`entries_`、元数据、桶数及 bucket word 宽度，并验证所有 hit/miss/mixed 查询。
-- 本次旧/新配对表是自包含的本地微基准（生成同样的 `uint64_t` 与 16 B `string_view` 键，两种表在同一进程里交替测量）。旧后端源码可从 `git show ccdc97d:include/tessera/tessera.hpp` 取回；配对比较不把旧表数组结构当作公共 API。
-- 固定 16 B 字符串/整数的合成 Google Benchmark 仍可用于跨库比较；请不要把不同轮次或不同编译器的绝对数字直接混表。
-
-## 归档：分组指纹后端（旧，已移除）
-
-旧后端把 16 lane 指纹组、dense rank、三角探测和 compact group 全部放在 constexpr 构建里。它在 2026-12-22 之前的结果见提交 `ccdc97d` 的 `benchmarks/RESULTS.md` 与 `benchmarks/scenario_results.csv`：旧实现和结论围绕「编译期只消除构造、未知查询仍需探测」展开，已经不代表当前代码。上面的旧/新配对数字才是本次重构的对照。
+两个套件启动时都会打印对象大小，并校验所有 hit/miss 答案（`all hit/miss answers validated: yes`）。`TESSERA_BENCHMARK_SIZES` / `TESSERA_SCENARIO_SIZES` 可以改合成套件与场景套件的规模。

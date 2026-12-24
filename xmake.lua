@@ -20,7 +20,12 @@ target("tessera_demo")
     set_kind("binary")
     add_files("src/main.cpp")
     add_includedirs("include", {public = true})
-    add_syslinks("stdc++exp") -- libstdc++'s std::print implementation (GCC)
+    -- libstdc++'s <print> symbols live in a separate library.  The CMake build,
+    -- which is the cross-platform contract, links it only for GCC and for clang
+    -- in GNU mode; here it is linked on the platforms that ship libstdc++.
+    if is_plat("linux") or is_plat("mingw") or is_plat("msys") then
+        add_syslinks("stdc++exp")
+    end
 
 target("tessera_tests")
     set_kind("binary")
@@ -35,6 +40,18 @@ target("tessera_benchmark")
     add_files("benchmarks/tessera_benchmarks.cpp")
     add_includedirs("include")
     add_defines("TESSERA_BENCH_N=1024")
+    -- Several compile-time tables in one translation unit exceed GCC's default
+    -- constant-evaluation allowance.
+    add_cxflags("-fconstexpr-ops-limit=1000000000")
+    add_packages("benchmark", "frozen", "unordered_dense")
+
+-- Real vocabularies: chemical elements, RNA codons and stock tickers.
+target("tessera_datasets")
+    set_kind("binary")
+    add_files("benchmarks/tessera_datasets.cpp")
+    add_includedirs("include", "src")
+    add_defines("TESSERA_DATASETS_WITH_FROZEN=1")
+    add_cxflags("-fconstexpr-ops-limit=1000000000")
     add_packages("benchmark", "frozen", "unordered_dense")
 
 -- Multi-dimensional workload suite (variable-length keys, mixed skewed traffic).

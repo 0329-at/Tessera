@@ -24,9 +24,9 @@ struct hash<collision_key> {
 }
 
 // Makes equality observable while using the same identity hash and
-// "already avalanching" marker as a small integral key.  The Bloom bit must
-// come from the seeded hash: raw small integers have no high bits, so using
-// table_hash directly would put every key in bit 0 and reject nothing.
+// "already avalanching" marker as a small integral key.  Every lookup of an
+// absent key must compare the stored key exactly once, which is what the
+// counts below pin down.
 struct counted_key {
     int value;
 };
@@ -377,7 +377,7 @@ TEST(ConstexprMap, RandomLayoutAndLookup) {
     EXPECT_EQ(table.find(extra.back().first), table.end());
 }
 
-TEST(ConstexprMap, SmallIntegerBloomRejectsAbsentKeys) {
+TEST(ConstexprMap, AbsentKeysAreRejectedByTheKeyComparison) {
     counted_key_equality_calls = 0;
     for (int i = 0; i < 256; ++i) {
         const auto it = counted_table.find(counted_key{i});
@@ -386,13 +386,13 @@ TEST(ConstexprMap, SmallIntegerBloomRejectsAbsentKeys) {
     }
     EXPECT_EQ(counted_key_equality_calls, 256u);
 
+    // CHD stores only the displacement pair, so there is no per-bucket filter:
+    // every absent query reads one entry and is rejected by the key comparison.
     counted_key_equality_calls = 0;
     for (int query = 4096; query < 4608; ++query) {
         EXPECT_EQ(counted_table.find(counted_key{query}), counted_table.end());
     }
-    // Without a seeded Bloom bit every absent query that lands in a non-empty
-    // bucket would have to compare a Key; only a small false-positive rate is OK.
-    EXPECT_LT(counted_key_equality_calls, 128u);
+    EXPECT_EQ(counted_key_equality_calls, 512u);
 }
 
 TEST(ConstexprMap, LongStringsAndCopies) {
@@ -473,6 +473,124 @@ TEST(ConstexprMap, StringHashCoversEveryByteThroughEveryBlock) {
     static_assert(tessera::detail::hash_bytes(sample) == tessera::detail::hash_bytes(sample));
     static_assert(tessera::detail::hash_bytes(sample) !=
                   tessera::detail::hash_bytes("0123456789abcdef-0123456789abcdef-0123456789abcdeG"));
+}
+
+// ---------------------------------------------------------------------------
+// Bucket counts: Buckets is the number of displacement pairs the table stores,
+// so N / Buckets is the average number of keys per bucket.  Fewer buckets means
+// less metadata and a harder compile-time search; the lookup path is the same.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Half as many buckets as slots.
+inline constexpr auto half_buckets = tessera::make_map<
+    std::uint64_t, std::uint32_t, 512, tessera::default_hash<std::uint64_t>,
+    std::equal_to<>, 256>(random_items<512>());
+static_assert(decltype(half_buckets)::bucket_count == 256);
+static_assert(half_buckets.size() == 512);
+static_assert(half_buckets.at(random_items<512>()[7].first) == 7);
+static_assert(half_buckets.find(random_items<512>()[511].first) != half_buckets.end());
+static_assert(!half_buckets.contains(0xdeadbeefULL));
+
+// A quarter of the buckets: four keys per bucket on average.
+inline constexpr auto quarter_buckets = tessera::make_map<
+    std::uint64_t, std::uint32_t, 256, tessera::default_hash<std::uint64_t>,
+    std::equal_to<>, 64>(random_items<256>());
+static_assert(decltype(quarter_buckets)::bucket_count == 64);
+static_assert(quarter_buckets.at(random_items<256>()[255].first) == 255);
+
+// One bucket for the whole table: one displacement pair has to place every key.
+inline constexpr auto single_bucket = tessera::make_map<
+    int, int, 4, tessera::default_hash<int>, std::equal_to<>, 1>(
+    std::array{std::pair{1, 10}, std::pair{2, 20}, std::pair{3, 30}, std::pair{4, 40}});
+static_assert(decltype(single_bucket)::bucket_count == 1);
+static_assert(single_bucket.at(3) == 30 && !single_bucket.contains(5));
+
+// More buckets than slots is legal, if pointless.
+inline constexpr auto wide_buckets = tessera::make_map<
+    int, int, 4, tessera::default_hash<int>, std::equal_to<>, 16>(
+    std::array{std::pair{1, 10}, std::pair{2, 20}, std::pair{3, 30}, std::pair{4, 40}});
+static_assert(decltype(wide_buckets)::bucket_count == 16);
+static_assert(wide_buckets.at(4) == 40 && !wide_buckets.contains(0));
+
+// A string table with fewer buckets than slots.
+inline constexpr auto http_few_buckets = tessera::make_map<
+    std::string_view, int, 10, tessera::default_hash<std::string_view>,
+    std::equal_to<>, 4>(http_items);
+static_assert(decltype(http_few_buckets)::bucket_count == 4);
+static_assert(http_few_buckets.at("IM A TEAPOT"sv) == 418);
+static_assert(http_few_buckets.at("UNPROCESSABLE CONTENT") == 422);
+static_assert(http_few_buckets.find("TEAPOT"sv) == http_few_buckets.end());
+
+// Full-bucket twins of the tables above, used to check that they agree on the
+// mapping.  Maps with different bucket counts are different types, so equality
+// across them is not offered; the mapping is compared through lookups instead.
+inline constexpr auto full_buckets_half = tessera::make_map(random_items<512>());
+inline constexpr auto full_buckets_quarter = tessera::make_map(random_items<256>());
+static_assert(full_buckets_half.at(random_items<512>()[7].first) ==
+              half_buckets.at(random_items<512>()[7].first));
+
+// ---------------------------------------------------------------------------
+// Compile-time introspection and self-checks.
+// ---------------------------------------------------------------------------
+
+// The solved layout re-checks itself: every key is found, each at its own slot.
+static_assert(http.verify());
+static_assert(random_257.verify());
+static_assert(half_buckets.verify());
+static_assert(quarter_buckets.verify());
+static_assert(single_bucket.verify());
+static_assert(wide_buckets.verify());
+static_assert(empty.verify());
+
+// Metadata size is known at compile time.
+// One to eight bytes per bucket word, plus the eight-byte seed.
+static_assert(decltype(http)::metadata_bytes >= decltype(http)::bucket_count + 8);
+static_assert(decltype(http)::metadata_bytes <= decltype(http)::bucket_count * 8 + 8);
+static_assert(decltype(empty)::metadata_bytes == 8);
+static_assert(decltype(http)::metadata_bits_per_key() > 0.0);
+static_assert(decltype(empty)::metadata_bits_per_key() == 0.0);
+
+// A table and its copy share a layout, and so a digest; different key sets do
+// not.
+inline constexpr auto http_copy = http;
+static_assert(http_copy.digest() == http.digest());
+static_assert(http.digest() != random_257.digest());
+
+} // namespace
+
+TEST(ConstexprMap, BucketCountsFindEveryKeyOnce) {
+    const auto table = tessera::make_map<std::uint64_t, std::uint32_t, 1024,
+                                         tessera::default_hash<std::uint64_t>,
+                                         std::equal_to<>, 256>(random_items<1024>());
+    const auto items = random_items<1024>();
+    EXPECT_EQ(table.size(), 1024u);
+    EXPECT_EQ(decltype(table)::bucket_count, 256u);
+
+    std::array<bool, 1024> seen{};
+    for (const auto& entry : items) {
+        const auto it = table.find(entry.first);
+        ASSERT_NE(it, table.end());
+        EXPECT_EQ(it->second, entry.second);
+        const auto rank = static_cast<std::size_t>(it - table.begin());
+        ASSERT_LT(rank, table.size());
+        EXPECT_FALSE(seen[rank]);
+        seen[rank] = true;
+    }
+    for (bool present : seen) EXPECT_TRUE(present);
+
+    for (std::size_t i = 0; i < 512; ++i)
+        EXPECT_EQ(table.find(splitmix64(0xfeedfacecafebeefULL + i)), table.end());
+}
+
+TEST(ConstexprMap, BucketCountsShareTheMapping) {
+    for (const auto& entry : random_items<512>())
+        EXPECT_EQ(half_buckets.at(entry.first), full_buckets_half.at(entry.first));
+    for (const auto& entry : random_items<256>())
+        EXPECT_EQ(quarter_buckets.at(entry.first), full_buckets_quarter.at(entry.first));
+    EXPECT_EQ(single_bucket.at(2), 20);
+    EXPECT_EQ(wide_buckets.at(2), 20);
+    EXPECT_EQ(http_few_buckets.at("CONFLICT"sv), 409);
 }
 
 int main(int argc, char** argv) {

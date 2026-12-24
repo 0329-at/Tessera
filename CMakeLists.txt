@@ -59,6 +59,32 @@ if(TESSERA_BUILD_TESTS)
     add_test(NAME tessera_tests COMMAND tessera_tests)
 endif()
 
+function(tessera_add_benchmark_targets prefix source size_define sizes_var frozen_define)
+    foreach(n IN LISTS ${sizes_var})
+        set(target ${prefix}_${n})
+        add_executable(${target} ${source})
+        target_compile_definitions(${target} PRIVATE ${size_define}=${n})
+        target_link_libraries(${target} PRIVATE
+            tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
+        set_target_properties(${target} PROPERTIES
+            CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        tessera_enable_warnings(${target})
+        # This translation unit instantiates several compile-time tables (Tessera
+        # plus the competitors), so it needs a raised constant-evaluation
+        # allowance at every size, not only for the large ones.
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${target} PRIVATE -fconstexpr-ops-limit=1000000000)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${target} PRIVATE -fconstexpr-steps=1000000000)
+        endif()
+        # frozen's constexpr constructor exceeds GCC's practical evaluation memory
+        # at this size, even with the raised operation allowance.
+        if(n GREATER_EQUAL 16384)
+            target_compile_definitions(${target} PRIVATE ${frozen_define}=0)
+        endif()
+    endforeach()
+endfunction()
+
 option(TESSERA_BUILD_BENCHMARKS
     "Build the Google Benchmark comparison suite (fetches pinned third-party sources)" OFF)
 if(TESSERA_BUILD_BENCHMARKS)
@@ -83,56 +109,31 @@ if(TESSERA_BUILD_BENCHMARKS)
     FetchContent_MakeAvailable(google_benchmark frozen unordered_dense)
 
     # One executable per N keeps template instantiation and constexpr work bounded.
-    # Large tables need a higher constant-evaluation allowance for competitors.
     set(TESSERA_BENCHMARK_SIZES "64;256;1024;4096;16384" CACHE STRING
         "Semicolon-separated key counts for tessera_bench_<N> targets")
-    foreach(n IN LISTS TESSERA_BENCHMARK_SIZES)
-        add_executable(tessera_bench_${n} benchmarks/tessera_benchmarks.cpp)
-        target_compile_definitions(tessera_bench_${n} PRIVATE TESSERA_BENCH_N=${n})
-        target_link_libraries(tessera_bench_${n} PRIVATE
-            tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
-        set_target_properties(tessera_bench_${n} PROPERTIES
-            CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-        tessera_enable_warnings(tessera_bench_${n})
-        if(n GREATER_EQUAL 4096)
-            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-                target_compile_options(tessera_bench_${n} PRIVATE
-                    -fconstexpr-ops-limit=1000000000)
-            elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                target_compile_options(tessera_bench_${n} PRIVATE
-                    -fconstexpr-steps=1000000000)
-            endif()
-        endif()
-        if(n GREATER_EQUAL 16384)
-            # frozen's constexpr constructor exceeds GCC's practical evaluation
-            # memory at this size, even with the raised operation allowance.
-            target_compile_definitions(tessera_bench_${n} PRIVATE TESSERA_BENCH_WITH_FROZEN=0)
-        endif()
-    endforeach()
-
     # Workload-shaped suite: realistic variable-length keys and mixed traffic.
     set(TESSERA_SCENARIO_SIZES "256;4096;16384" CACHE STRING
         "Semicolon-separated key counts for tessera_scenarios_<N> targets")
-    foreach(n IN LISTS TESSERA_SCENARIO_SIZES)
-        add_executable(tessera_scenarios_${n} benchmarks/tessera_scenarios.cpp)
-        target_compile_definitions(tessera_scenarios_${n} PRIVATE TESSERA_SCENARIO_N=${n})
-        target_link_libraries(tessera_scenarios_${n} PRIVATE
-            tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
-        set_target_properties(tessera_scenarios_${n} PROPERTIES
-            CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-        tessera_enable_warnings(tessera_scenarios_${n})
-        if(n GREATER_EQUAL 4096)
-            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-                target_compile_options(tessera_scenarios_${n} PRIVATE
-                    -fconstexpr-ops-limit=1000000000)
-            elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                target_compile_options(tessera_scenarios_${n} PRIVATE
-                    -fconstexpr-steps=1000000000)
-            endif()
-        endif()
-        if(n GREATER_EQUAL 16384)
-            # Keep the same documented frozen constexpr-memory limit as above.
-            target_compile_definitions(tessera_scenarios_${n} PRIVATE TESSERA_SCENARIO_WITH_FROZEN=0)
-        endif()
-    endforeach()
+
+    tessera_add_benchmark_targets(tessera_bench benchmarks/tessera_benchmarks.cpp
+        TESSERA_BENCH_N TESSERA_BENCHMARK_SIZES TESSERA_BENCH_WITH_FROZEN)
+    tessera_add_benchmark_targets(tessera_scenarios benchmarks/tessera_scenarios.cpp
+        TESSERA_SCENARIO_N TESSERA_SCENARIO_SIZES TESSERA_SCENARIO_WITH_FROZEN)
+
+    # Real vocabularies at their natural sizes: chemical elements, RNA codons
+    # and stock tickers.  One executable; the datasets are fixed.
+    add_executable(tessera_datasets benchmarks/tessera_datasets.cpp)
+    target_include_directories(tessera_datasets PRIVATE src)
+    target_compile_definitions(tessera_datasets PRIVATE TESSERA_DATASETS_WITH_FROZEN=1)
+    target_link_libraries(tessera_datasets PRIVATE
+        tessera::tessera benchmark::benchmark frozen::frozen unordered_dense::unordered_dense)
+    set_target_properties(tessera_datasets PROPERTIES
+        CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    tessera_enable_warnings(tessera_datasets)
+    # Several compile-time tables in one translation unit.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(tessera_datasets PRIVATE -fconstexpr-ops-limit=1000000000)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(tessera_datasets PRIVATE -fconstexpr-steps=1000000000)
+    endif()
 endif()

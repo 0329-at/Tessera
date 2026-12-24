@@ -1,78 +1,92 @@
-// A short tour of Tessera. Every table below is solved during constant
-// evaluation; main() only performs lookups and formats results with std::print.
+// A short tour of Tessera over three real vocabularies: chemical elements, RNA
+// codons and stock tickers.  Every table is solved during constant evaluation;
+// main() only performs lookups and formats results with std::print.
 #include <tessera/tessera.hpp>
 
+#include "datasets.hpp"
+
 #include <array>
-#include <cstdint>
+#include <cstddef>
 #include <print>
 #include <string>
 #include <string_view>
-#include <utility>
 
 using namespace std::literals;
+using namespace tessera_datasets;
 
-inline constexpr auto http_items = std::to_array<std::pair<std::string_view, int>>({
-    {"OK", 200}, {"CREATED", 201}, {"NO CONTENT", 204}, {"NOT FOUND", 404}});
-inline constexpr auto http_status = tessera::make_map(http_items);
+// One table per vocabulary.  N is deduced from the array; the default bucket
+// count is the power of two nearest N / 3.
+inline constexpr auto atomic_mass = tessera::make_map(elements);
+inline constexpr auto codon_table = tessera::make_map(codons);
+inline constexpr auto ticker_price = tessera::make_map(tickers);
 
-struct endpoint {
-    std::string_view handler;
-    std::uint32_t body_limit;
-};
+// Everything is decided at compile time: these are not runtime assertions.
+static_assert(atomic_mass.size() == element_count);
+static_assert(atomic_mass.at("Fe"sv) == 55.845);
+static_assert(atomic_mass.at("U"sv) == 238.03);
+static_assert(atomic_mass.find("Xx"sv) == atomic_mass.end());
 
-inline constexpr auto api_items = std::to_array<std::pair<std::string_view, endpoint>>({
-    {"/health", endpoint{"health", 0}},
-    {"/users", endpoint{"list_users", 0}},
-    {"/users/:id", endpoint{"get_user", 0}},
-    {"POST /users", endpoint{"create_user", 4096}},
-    {"DELETE /users/42", endpoint{"delete_user", 0}}});
-inline constexpr auto api = tessera::make_map(api_items);
+static_assert(codon_table.size() == 64);
+static_assert(codon_table.at("AUG"sv) == 'M');   // start codon
+static_assert(codon_table.at("UAA"sv) == '*');   // stop codon
+static_assert(codon_table.find("AUGC"sv) == codon_table.end());
 
-static_assert(http_status.at("NO CONTENT"sv) == 204);
-static_assert(api.contains("POST /users"));             // heterogeneous const char* query
-static_assert(api.find("PATCH /users/42"sv) == api.end()); // never assumes a hit
+static_assert(ticker_price.at("MSFT"sv) == 442.10);
+static_assert(ticker_price.contains("BRK.B"sv));  // a key with a dot in it
+static_assert(!ticker_price.contains("NOPE"sv));
 
-// make_map deduces Key, Value and N from the std::array. A C array also works:
-// tessera::make_map(route_array).  C++26 also allows a consteval function to
-// catch a missing at():
-consteval bool missing_key_is_catchable() {
+// A miss is reported as a miss; the table never invents an entry.
+consteval bool unknown_element_is_absent() {
     try {
-        (void)http_status.at("TEAPOT"sv);
+        (void)atomic_mass.at("Xx"sv);
     } catch (const tessera::out_of_range&) {
         return true;
     }
     return false;
 }
-static_assert(missing_key_is_catchable());
+static_assert(unknown_element_is_absent());
 
-// A C array of std::pair entries from compile-time data.
-inline constexpr std::pair<int, int> route_pairs[] = {{1, 100}, {2, 101}, {4, 104}, {5, 105}};
-inline constexpr auto route_ids = tessera::make_map(route_pairs);
-
-consteval std::int32_t route_id(const auto& routes, std::int32_t path) {
-    const auto it = routes.find(path);
-    return it == routes.end() ? -1 : it->second;
+// Translate an mRNA sequence one codon at a time.
+std::string translate(std::string_view mrna) {
+    std::string protein;
+    for (std::size_t at = 0; at + 3 <= mrna.size(); at += 3) {
+        const auto it = codon_table.find(mrna.substr(at, 3));
+        if (it == codon_table.end()) return protein + '?';
+        if (it->second == '*') break;
+        protein += it->second;
+    }
+    return protein;
 }
-static_assert(route_id(route_ids, 4) == 104);
-static_assert(route_id(route_ids, 9) == -1);
 
 int main() {
-    std::print("HTTP status: CREATED -> {}\n", http_status.at("CREATED"sv));
-
-    std::print("\nAPI endpoints (perfect-hash slot order):\n");
-    for (const char* request : {"POST /users", "DELETE /nope"}) {
-        if (const auto it = api.find(request); it != api.end()) {
-            std::print("  {} -> {} (body limit {})\n", request, it->second.handler,
-                       it->second.body_limit);
-        } else {
-            std::print("  {} -> not found\n", request);
-        }
+    std::print("atomic mass ({} elements, {} buckets)\n", atomic_mass.size(),
+               decltype(atomic_mass)::bucket_count);
+    for (std::string_view symbol : {"Fe"sv, "Au"sv, "Xx"sv}) {
+        if (const auto it = atomic_mass.find(symbol); it != atomic_mass.end())
+            std::print("  {:>2} -> {} u\n", symbol, it->second);
+        else
+            std::print("  {:>2} -> unknown element\n", symbol);
     }
 
-    const std::string key = "POST /users"; // owning query type; lookup does not allocate
-    std::print("\napi.at(std::string) -> {}\n", api.at(key).handler);
-    std::print("route_id(route_ids, 4) -> {}\n", route_id(route_ids, 4));
-    const auto status_copy = http_status;
-    std::print("http_status == its copy: {}\n", http_status == status_copy ? "yes" : "no");
-    std::print("stored entries: {}\n", http_status.size() + api.size() + route_ids.size());
+    std::print("\ntranslation ({} codons, {} buckets)\n", codon_table.size(),
+               decltype(codon_table)::bucket_count);
+    // AUG UUU UGG UAA -> Met-Phe-Trp, then stop.
+    std::print("  AUG UUU UGG UAA -> {}\n", translate("AUGUUUUGGUAA"sv));
+    std::print("  AUGAUG -> {}\n", translate("AUGAUG"sv));
+
+    std::print("\ntickers ({} symbols, {} buckets)\n", ticker_price.size(),
+               decltype(ticker_price)::bucket_count);
+    // An owning query type: lookup does not allocate.
+    const std::string symbol = "NVDA";
+    for (std::string_view query : {std::string_view{symbol}, "MSFT"sv, "NOPE"sv}) {
+        if (const auto it = ticker_price.find(query); it != ticker_price.end())
+            std::print("  {:<6} -> {:.2f}\n", query, it->second);
+        else
+            std::print("  {:<6} -> not listed\n", query);
+    }
+
+    const auto copy = ticker_price;
+    std::print("\ncopy compares equal: {}\n", copy == ticker_price ? "yes" : "no");
+    std::print("entries: {} + {} + {}\n", atomic_mass.size(), codon_table.size(),
+               ticker_price.size());
 }
