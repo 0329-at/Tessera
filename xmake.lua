@@ -32,6 +32,9 @@ target("tessera_tests")
     add_files("tests/tessera_tests.cpp")
     add_includedirs("include")
     add_packages("gtest")
+    -- The randomized N=4096 table exceeds GCC's default constant-evaluation
+    -- allowance; CMake passes the same option to this target.
+    add_cxflags("-fconstexpr-ops-limit=1000000000")
 
 -- One size per target keeps compile-time work bounded. CMake builds the full
 -- 64..16384 sweep; this target is the quick N=1024 Google Benchmark comparison.
