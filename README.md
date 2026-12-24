@@ -26,24 +26,13 @@ add_subdirectory(path/to/Tessera)
 target_link_libraries(app PRIVATE tessera::tessera)
 ```
 
-**CMake, with FetchContent:**
-
-```cmake
-include(FetchContent)
-FetchContent_Declare(tessera
-    GIT_REPOSITORY https://github.com/0329-at/Tessera.git
-    GIT_TAG main)  # pin a release tag in your own build
-set(TESSERA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(TESSERA_BUILD_DEMO OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(tessera)
-target_link_libraries(app PRIVATE tessera::tessera)
-```
-
 ## Quick start
 
 ### Requirements
 
-C++26 with constexpr `std::vector` and constexpr exceptions. Tested with GCC 16.2; CI runs GCC 16 on Ubuntu 26.04. Clang and MSVC are not verified yet, because their standard libraries do not provide constexpr exceptions (P3372 / P3068) at the time of writing. Building the project itself needs CMake 3.30+; using the header alone does not.
+C++26. Tested with GCC 16.2; CI runs GCC 16 on Ubuntu 26.04. MSVC and Clang are not verified yet: the test suite uses compile-time exception handling that their standard libraries did not support at the time of writing. Building the project itself needs CMake 3.30+; using the header alone does not.
+
+The examples use `std::println` from `<print>`. With GCC, link `stdc++exp`, for example `g++ -std=c++26 -O2 example.cpp -lstdc++exp`.
 
 ### First map
 
@@ -55,7 +44,7 @@ C++26 with constexpr `std::vector` and constexpr exceptions. Tested with GCC 16.
 
 using namespace std::literals;
 
-// Chemical element symbol -> standard atomic weight.
+// A subset of chemical elements: symbol -> standard atomic weight.
 constexpr auto elements = std::to_array<std::pair<std::string_view, double>>({
     {"H", 1.008}, {"He", 4.0026}, {"C", 12.011}, {"N", 14.007}, {"O", 15.999},
     {"Na", 22.990}, {"Mg", 24.305}, {"Fe", 55.845}, {"Cu", 63.546}, {"Au", 196.97},
@@ -88,6 +77,8 @@ int main() {
 4. **One slot.** `slot = reduce(f1 * multiplier + f2 + (offset << shift))`, where the reduction maps a 32-bit value into `[0, N)`. The offset sits inside the reduction on purpose: the 32-bit wrap-around then takes care of the modulus, so there is no conditional subtract.
 5. **Verify.** Read `entries_[slot]` and compare the complete key.
 
+There is no per-bucket filter: an absent key still computes a slot, reads one entry, and is rejected by the complete key comparison.
+
 ### The compile-time construction
 
 `make_map` runs CHD — hash, displace, compress — in constant evaluation and stores only its result:
@@ -96,11 +87,7 @@ int main() {
 - **Displace.** Buckets are placed largest first, ties by bucket index. A single-key bucket needs no search: multiplier `0` collapses the `f1` term and one offset places it. A multi-key bucket takes the first displacement pair that lands all of its keys on distinct free slots, walking the free slots so the first member is anchored on a free one.
 - **Compress.** The pair is packed into one word as narrow as its two fields allow, and the element type is the smallest that holds them.
 
-A seed that cannot be completed is abandoned whole and the next deterministic seed is tried. Duplicate keys, and two distinct keys that share a 64-bit hash, are diagnosed when a seed is rejected for that reason — the only time they can occur.
-
-### Bucket count
-
-`Buckets` is the number of displacement pairs the table stores, so `N / Buckets` is the average number of keys per bucket. It defaults to the power of two nearest `N / 3`. The power of two matters on the lookup path: selecting a bucket is then a shift, where any other count costs a fast-range multiply.
+A seed that cannot be completed is abandoned whole and the next deterministic seed is tried. If a seed fails because two keys share the same split, the solver checks whether they are equal keys or distinct keys with the same 64-bit hash and reports the matching `construction_error`.
 
 ## Building tables
 
@@ -130,11 +117,24 @@ The array is passed by value, so lvalues are copied and rvalues moved. `make_map
 using namespace std::literals;
 
 // The standard genetic code: 64 codons, three of them stop codons.
+// The standard genetic code: 64 codons, three of them stop codons.
 constexpr auto codons = std::to_array<std::pair<std::string_view, char>>({
     {"UUU", 'F'}, {"UUC", 'F'}, {"UUA", 'L'}, {"UUG", 'L'},
-    {"AUG", 'M'}, {"UAA", '*'}, {"UAG", '*'}, {"UGA", '*'},
-    {"UGG", 'W'}, {"GGU", 'G'}, {"GGC", 'G'}, {"GGA", 'G'}, {"GGG", 'G'},
-    // ... the remaining 51
+    {"CUU", 'L'}, {"CUC", 'L'}, {"CUA", 'L'}, {"CUG", 'L'},
+    {"AUU", 'I'}, {"AUC", 'I'}, {"AUA", 'I'}, {"AUG", 'M'},
+    {"GUU", 'V'}, {"GUC", 'V'}, {"GUA", 'V'}, {"GUG", 'V'},
+    {"UCU", 'S'}, {"UCC", 'S'}, {"UCA", 'S'}, {"UCG", 'S'},
+    {"CCU", 'P'}, {"CCC", 'P'}, {"CCA", 'P'}, {"CCG", 'P'},
+    {"ACU", 'T'}, {"ACC", 'T'}, {"ACA", 'T'}, {"ACG", 'T'},
+    {"GCU", 'A'}, {"GCC", 'A'}, {"GCA", 'A'}, {"GCG", 'A'},
+    {"UAU", 'Y'}, {"UAC", 'Y'}, {"UAA", '*'}, {"UAG", '*'},
+    {"CAU", 'H'}, {"CAC", 'H'}, {"CAA", 'Q'}, {"CAG", 'Q'},
+    {"AAU", 'N'}, {"AAC", 'N'}, {"AAA", 'K'}, {"AAG", 'K'},
+    {"GAU", 'D'}, {"GAC", 'D'}, {"GAA", 'E'}, {"GAG", 'E'},
+    {"UGU", 'C'}, {"UGC", 'C'}, {"UGA", '*'}, {"UGG", 'W'},
+    {"CGU", 'R'}, {"CGC", 'R'}, {"CGA", 'R'}, {"CGG", 'R'},
+    {"AGU", 'S'}, {"AGC", 'S'}, {"AGA", 'R'}, {"AGG", 'R'},
+    {"GGU", 'G'}, {"GGC", 'G'}, {"GGA", 'G'}, {"GGG", 'G'},
 });
 constexpr auto codon_table = tessera::make_map(codons);
 
@@ -321,7 +321,7 @@ constexpr std::uint64_t digest() const noexcept;         // fingerprint of the s
 consteval bool verify() const;                           // every key found, each at its own slot
 ```
 
-`verify()` is `consteval`, so it can only run at compile time: `static_assert(table.verify())` re-checks a solved layout for free. `digest()` covers the seed, the bucket words and the keys in slot order, so a `static_assert` on it pins a layout down.
+`verify()` is `consteval`, so it can only run at compile time: `static_assert(table.verify())` re-checks a solved layout for free. `digest()` mixes the seed, the bucket words and the per-key table hashes in slot order, so a `static_assert` on it pins a layout down. It fingerprints the layout, not the mapped values.
 
 ### Lookup
 
@@ -342,7 +342,7 @@ constexpr const Value& at(const Query& query) const;
 
 `contains` returns `find(query) != end()`; `count` returns 0 or 1; `find` returns `end()` when absent. `at` throws `tessera::out_of_range` when absent. There is no `operator[]`.
 
-`safe_query<Key, Query, Hash = default_hash<Key>, KeyEqual = std::equal_to<>>` accepts the exact Key, any `Query` accepted by both policies for non-arithmetic keys, and any string-view-convertible `Query` for string keys. Arithmetic and enum keys accept only the exact Key type, so `find(1LL)` on an `int` key is rejected; cast explicitly. There is no non-template `find(const Key&)` overload. Nothrow is not required and only controls conditional `noexcept`.
+`safe_query<Key, Query, Hash = default_hash<Key>, KeyEqual = std::equal_to<>>` accepts the exact Key and, for non-arithmetic keys, any `Query` accepted by both policies. With the default policies, string keys therefore accept anything convertible to `std::string_view`. Arithmetic and enum keys accept only the exact Key type, so `find(1LL)` on an `int` key is rejected; cast explicitly. There is no non-template `find(const Key&)` overload. Nothrow is not required and only controls conditional `noexcept`.
 
 ### Equality
 
@@ -414,85 +414,45 @@ int main() {
 
 In C++26 both exception types can be used during constant evaluation; an uncaught throw fails compilation.
 
-## Bucket count
+## Bucket count and metadata
 
-The trailing `Buckets` parameter sets how many displacement pairs the table stores.
+`Buckets` is the number of displacement pairs stored, so `N / Buckets` is the average number of keys per bucket. It defaults to the power of two nearest `N / 3`. A power-of-two bucket count turns bucket selection into a shift; any other count uses a fast-range multiply. Fewer buckets means less metadata and a harder compile-time search; more buckets means more metadata and an easier search. `Buckets` may be larger than `N`; a non-empty map needs at least one bucket. If the search exhausts its work budget, `make_map` throws `construction_error` and suggests raising `Buckets` or the compiler limit.
 
 ```cpp
+#include <tessera/tessera.hpp>
+#include <array>
+#include <print>
+#include <string_view>
+
+using namespace std::literals;
+
 constexpr auto items = std::to_array<std::pair<std::string_view, int>>({
     {"OK", 200}, {"CREATED", 201}, {"NOT FOUND", 404}});
 
-// Two displacement pairs for three keys.
+// Two buckets for three keys (Hash and KeyEqual are named to reach Buckets).
 constexpr auto compact = tessera::make_map<std::string_view, int, 3,
-                                           tessera::default_hash<std::string_view>,
-                                           std::equal_to<>, 2>(items);
+    tessera::default_hash<std::string_view>, std::equal_to<>, 2>(items);
 static_assert(decltype(compact)::bucket_count == 2);
+static_assert(compact.verify());
+
+int main() {
+    std::println("{} buckets, {} metadata bytes, {:.2f} bits/key",
+                 decltype(compact)::bucket_count,
+                 decltype(compact)::metadata_bytes,
+                 decltype(compact)::metadata_bits_per_key());
+}
+// Output:
+// 2 buckets, 12 metadata bytes, 32.00 bits/key
 ```
 
-Measured at N=1024 with `uint64_t` keys in a standalone micro-benchmark, five interleaved rounds:
-
-| Buckets | hit | miss |
-|---|---:|---:|
-| 256 (the default, a power of two) | 3.08 ns | 2.78 ns |
-| 255 | 3.43 ns | 3.14 ns |
-| 257 | 3.42 ns | 3.14 ns |
-
-**A power-of-two bucket count turns bucket selection into a shift**; any other count costs a fast-range multiply, which is the ~10% gap above. That is why the default is the power of two nearest `N / 3`, and why a hand-written `Buckets` should also be a power of two.
-
-Buckets down to `N / 4` build reliably — integer keys up to N=131072 and variable-length string keys at N=1024 and N=4096 were all solved. Below that the search exhausts its work budget and fails with an actionable `construction_error` in seconds instead of burning the whole constant-evaluation allowance. `Buckets` larger than `N` is accepted and only adds empty buckets.
-
-### Why a miss costs about as much as a hit
-
-CHD stores the displacement pair and nothing else, so there is no per-bucket filter: an absent key reads one entry and is rejected by the key comparison. On a minimal table that is the only way to reject it — there is no unused tail for the computed position to fall into, the way there is in a power-of-two table that keeps spare slots. That is the price of minimality, and it is why the miss column in the benchmarks below sits close to the hit column.
-
-## Benchmarks
-
-### Real vocabularies
-
-`benchmarks/tessera_datasets.cpp` compares against other libraries on three real vocabularies at their natural sizes: chemical elements (92 keys of one or two characters), RNA codons (64 three-character keys) and stock tickers (135 keys of one to five characters). Google Benchmark, GCC 16.2 `-O2`, 2394 MHz machine, best of three runs, nanoseconds per query:
-
-| dataset | | tessera | frozen | unordered_dense | std::unordered_map | std::map |
-|---|---|---:|---:|---:|---:|---:|
-| elements | hit | 10.10 | **9.01** | 12.45 | 25.26 | 34.70 |
-| elements | miss | 7.07 | **4.61** | 7.20 | 19.71 | 22.72 |
-| codons | hit | **8.59** | 12.02 | 12.89 | 27.59 | 36.38 |
-| codons | miss | 6.83 | **6.55** | 7.38 | 23.34 | 29.69 |
-| tickers | hit | **8.86** | 11.70 | 13.31 | 27.07 | 42.04 |
-| tickers | miss | 5.70 | **4.76** | 6.96 | 21.90 | 26.06 |
-
-Tessera wins the hit path on the larger vocabularies and stays close on the 92-element table. It loses the miss path to frozen everywhere, for the structural reason described above; frozen pays for it in size.
-
-### Synthetic keys
-
-`benchmarks/tessera_benchmarks.cpp`, N=1024, uniform hit/miss traffic, nanoseconds per query:
-
-| key | hit | miss |
-|---|---:|---:|
-| `uint32_t` | 2.54 | 2.33 |
-| 16-byte `string_view` | 8.73 | 7.15 |
-
-### Object size
-
-N=1024, complete `sizeof(map)`:
-
-| key | tessera | frozen | unordered_dense (object + index) |
-|---|---:|---:|---:|
-| `int` → `int` | 9224 | 24584 | 19520 |
-| 16-byte `string_view` → `int` | 25608 | 40968 | 35904 |
-
-Tessera's metadata is `Buckets * sizeof(bucket word) + 8`: 256 bucket words of two bytes each plus the seed. The entries themselves are `N * sizeof(std::pair<Key, Value>)`.
-
-## Compile-time cost
-
-Building a table is constant evaluation, and it dominates compile time: `-O0` and `-O2` take the same time for a large table, because the work is the construction, not code generation. One 16384-key integer table takes 17 s with GCC 16.2 `-O2`. Hashing is not the cost — 16384 `table_hash` calls take 1.6 s of that — the rest is moving data through the solver's scratch arrays.
-
-Large tables may need a larger constant-evaluation allowance: `-fconstexpr-ops-limit` (GCC), `-fconstexpr-steps` (Clang) or `/constexpr:steps` (MSVC).
+A bucket word is the smallest of `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t` that holds the bucket’s offset (`bit_width(N - 1)` bits) and an 8-bit multiplier. `metadata_bytes = Buckets * sizeof(bucket word) + 8`; the extra 8 bytes are the seed. `metadata_bits_per_key()` reports that metadata in bits per key, or 0 for an empty map.
 
 ## Limitations
 
 - `make_map` is compile-time only. Keys and mapped values must be constant-expression-friendly; long owning `std::string` values and `std::unique_ptr` values cannot persist in a C++26 constant expression.
 - A `std::string_view` key does not own its characters; the referenced text must outlive the map.
 - Duplicate keys, and distinct keys that share a 64-bit hash, are rejected with `tessera::construction_error`.
+- Large tables may need a larger constant-evaluation allowance: `-fconstexpr-ops-limit` (GCC), `-fconstexpr-steps` (Clang) or `/constexpr:steps` (MSVC).
 - Iteration order is unspecified.
 - There is no installed package configuration; consume the headers or the CMake target as shown under [Install](#install).
 
@@ -505,16 +465,6 @@ cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/ci --parallel 4
 ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo
-```
-
-The benchmark suites are opt-in and fetch pinned third-party sources:
-
-```bash
-cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DTESSERA_BUILD_TESTS=OFF -DTESSERA_BUILD_DEMO=OFF -DTESSERA_BUILD_BENCHMARKS=ON
-cmake --build build/bench --target tessera_datasets tessera_bench_1024 --parallel 4
-./build/bench/tessera_datasets
-./build/bench/tessera_bench_1024 --benchmark_filter='^tessera/'
 ```
 
 ## License

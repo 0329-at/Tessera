@@ -5,11 +5,11 @@
 
 [English](README.md) | **简体中文**
 
-一个 C++26、header-only 的**编译期最小完美哈希表**。给它一组固定 Key，`tessera::make_map` 会在常量求值里把整张表解出来 —— 分桶、位移搜索、打包 —— 对象里只存答案：每个桶一个位移对。运行期一次查找只做：hash 一次、乘以表的种子、读一个 bucket word、把位移对算成槽位，最后校验完整 Key。
+Tessera 是一个 C++26、header-only 的**编译期最小完美哈希表**。给定固定 Key 集合，`tessera::make_map` 会在常量求值中构建整张表——分桶、位移搜索、打包——最终只保存答案：每个桶一个位移对。运行时一次查找只做：哈希一次、乘以表的 seed、读取一个 bucket word、由位移对算出槽位，再校验完整 Key。
 
-- **没有探测循环、没有空槽、没有运行时分配。** `make_map` 是 `consteval`，表在程序启动前就存在。
-- **minimal。** N 个 Key 正好占满 N 个槽，槽位下标就是 entry 下标 —— 没有 rank 数组、没有间接寻址。
-- **对缺键诚实。** 布局里不存任何过滤器，不存在的 Key 绝不会被报告成存在：完整 Key 比较说了算。
+- **没有探测循环、空槽和运行时分配。** `make_map` 是 `consteval`，表在程序启动前已经构建完成。
+- **最小。** N 个 Key 恰好占满 N 个槽位，槽位下标就是条目下标，没有 rank 数组，也没有间接寻址。
+- **不虚报命中。** 布局不保存过滤器；不存在的 Key 绝不会被报告为存在，由完整 Key 比较裁决。
 
 ## 安装
 
@@ -26,24 +26,13 @@ add_subdirectory(path/to/Tessera)
 target_link_libraries(app PRIVATE tessera::tessera)
 ```
 
-**CMake，用 FetchContent：**
-
-```cmake
-include(FetchContent)
-FetchContent_Declare(tessera
-    GIT_REPOSITORY https://github.com/0329-at/Tessera.git
-    GIT_TAG main)  # 自己的工程里请钉到发布 tag
-set(TESSERA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(TESSERA_BUILD_DEMO OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(tessera)
-target_link_libraries(app PRIVATE tessera::tessera)
-```
-
 ## 快速开始
 
 ### 环境要求
 
-需要支持 constexpr `std::vector` 与 constexpr 异常的 C++26 编译器及标准库。已测试 GCC 16.2，CI 跑 Ubuntu 26.04 上的 GCC 16。Clang 与 MSVC 目前未验证：它们的标准库尚未提供 constexpr 异常（P3372 / P3068）。构建本项目本身需要 CMake 3.30+，只使用头文件则不需要。
+需要 C++26。已测试 GCC 16.2；CI 在 Ubuntu 26.04 上使用 GCC 16。MSVC 与 Clang 尚未验证：测试套件使用了编译期异常处理，撰文时这两个标准库尚不支持。构建本项目本身需要 CMake 3.30+；仅使用头文件不需要。
+
+示例使用 `<print>` 中的 `std::println`。GCC 下需要链接 `stdc++exp`，例如 `g++ -std=c++26 -O2 example.cpp -lstdc++exp`。
 
 ### 第一个 map
 
@@ -55,7 +44,7 @@ target_link_libraries(app PRIVATE tessera::tessera)
 
 using namespace std::literals;
 
-// 元素符号 -> 标准原子量。
+// 部分化学元素：符号 -> 标准原子量。
 constexpr auto elements = std::to_array<std::pair<std::string_view, double>>({
     {"H", 1.008}, {"He", 4.0026}, {"C", 12.011}, {"N", 14.007}, {"O", 15.999},
     {"Na", 22.990}, {"Mg", 24.305}, {"Fe", 55.845}, {"Cu", 63.546}, {"Au", 196.97},
@@ -82,25 +71,23 @@ int main() {
 
 ### 查找路径
 
-1. **算 Key 的 hash。** `Hash` 产出 64 位。默认的整数、枚举和字符串 hasher 都带 `is_avalanching`，表会跳过额外的 MUM 归一化。
-2. **一次种子乘法。** `mixed = hash * seed`，`seed` 是编译期选出的奇数 64 位乘子。高半部既选桶、也充当加法分量 `f2`；低半部是乘法分量 `f1`。
-3. **读一个 bucket word。** 里面是这一桶的位移对：一个 offset 和一个 multiplier。
-4. **算出槽位。** `slot = reduce(f1 * multiplier + f2 + (offset << shift))`，reduce 把 32 位值映射到 `[0, N)`。offset 特意放在 reduce 之内：32 位回绕自动完成取模，省掉一次条件减法。
-5. **校验。** 读 `entries_[slot]`，比较完整 Key。
+1. **计算 Key 的哈希。** `Hash` 产生 64 位。默认的整数、枚举和字符串哈希器标记为 `is_avalanching`，因此表会跳过额外的 MUM 归一化。
+2. **一次种子乘法。** `mixed = hash * seed`，其中 `seed` 是编译期选出的奇数 64 位乘数。高 32 位用于选桶，并作为加法分量 `f2`；低 32 位作为乘法分量 `f1`。
+3. **一个 bucket word。** 它保存该桶的位移对：一个偏移量和一个乘数。
+4. **一个槽位。** `slot = reduce(f1 * multiplier + f2 + (offset << shift))`，`reduce` 把 32 位值映射到 `[0, N)`。偏移量被放进归约内部是刻意的：32 位回绕会自动完成取模，不需要条件减法。
+5. **校验。** 读取 `entries_[slot]`，比较完整 Key。
+
+没有逐桶过滤器：缺失 Key 仍会计算槽位、读取一个条目，再由完整 Key 比较拒绝。
 
 ### 编译期构造
 
-`make_map` 在常量求值里跑 CHD —— hash、displace、compress —— 只把结果存下来：
+`make_map` 在常量求值中运行 CHD——哈希、位移放置、压缩——只保存结果：
 
-- **hash。** 每个 Key 只 hash 一次，结果在所有 seed 尝试之间复用；一个 seed 把每个 Key 拆成桶和两个槽位分量。
-- **displace。** 桶按大小降序放置，同大小按桶下标。单键桶不需要搜索：multiplier 取 `0` 会把 `f1` 项消掉，一个 offset 就放好了。多键桶取第一个能让所有 Key 落在互异空槽上的位移对，并且是走空槽来枚举候选的 —— 第一个成员锚在空槽上。
-- **compress。** 位移对按两个字段允许的最窄宽度打包进一个 word，元素类型取能装下的最小者。
+- **哈希。** 每个 Key 只哈希一次，所有 seed 尝试复用结果；seed 把每个 Key 拆成桶和两个槽位分量。
+- **位移放置。** 桶按大小降序放置，同大小按桶下标。单键桶无需搜索：乘数取 `0` 消去 `f1` 项，一个偏移量即可放置。多键桶取第一个能让所有 Key 落在互不相同的空槽上的位移对；候选偏移量通过遍历空槽产生，因此第一个成员总锚定在空槽上。
+- **压缩。** 位移对按两个字段所需的最窄宽度打包进一个 word，word 的元素类型取能容纳它的最小类型。
 
-一个 seed 走不通就整表放弃，换下一个确定性的 seed。重复 Key、以及「两个不同 Key 共享同一 64 位 hash」只在 seed 因此被拒时才诊断 —— 那正是它们唯一可能出现的时刻。
-
-### 桶数
-
-`Buckets` 是表里存多少个位移对，所以 `N / Buckets` 就是平均每桶 Key 数，默认取最接近 `N / 3` 的 2 的幂。取 2 的幂对查找路径有实际影响：选桶变成移位，其他任何桶数都要做一次 fast-range 乘法。
+无法完成的 seed 会整个放弃，换下一个确定性 seed。若某个 seed 因两个 Key 的 split 相同而失败，求解器会检查它们是相等的 Key，还是仅共享同一个 64 位哈希，并抛出对应的 `construction_error`。
 
 ## 构建表
 
@@ -132,9 +119,21 @@ using namespace std::literals;
 // 标准遗传密码：64 个密码子，其中 3 个是终止密码子。
 constexpr auto codons = std::to_array<std::pair<std::string_view, char>>({
     {"UUU", 'F'}, {"UUC", 'F'}, {"UUA", 'L'}, {"UUG", 'L'},
-    {"AUG", 'M'}, {"UAA", '*'}, {"UAG", '*'}, {"UGA", '*'},
-    {"UGG", 'W'}, {"GGU", 'G'}, {"GGC", 'G'}, {"GGA", 'G'}, {"GGG", 'G'},
-    // ... 其余 51 个
+    {"CUU", 'L'}, {"CUC", 'L'}, {"CUA", 'L'}, {"CUG", 'L'},
+    {"AUU", 'I'}, {"AUC", 'I'}, {"AUA", 'I'}, {"AUG", 'M'},
+    {"GUU", 'V'}, {"GUC", 'V'}, {"GUA", 'V'}, {"GUG", 'V'},
+    {"UCU", 'S'}, {"UCC", 'S'}, {"UCA", 'S'}, {"UCG", 'S'},
+    {"CCU", 'P'}, {"CCC", 'P'}, {"CCA", 'P'}, {"CCG", 'P'},
+    {"ACU", 'T'}, {"ACC", 'T'}, {"ACA", 'T'}, {"ACG", 'T'},
+    {"GCU", 'A'}, {"GCC", 'A'}, {"GCA", 'A'}, {"GCG", 'A'},
+    {"UAU", 'Y'}, {"UAC", 'Y'}, {"UAA", '*'}, {"UAG", '*'},
+    {"CAU", 'H'}, {"CAC", 'H'}, {"CAA", 'Q'}, {"CAG", 'Q'},
+    {"AAU", 'N'}, {"AAC", 'N'}, {"AAA", 'K'}, {"AAG", 'K'},
+    {"GAU", 'D'}, {"GAC", 'D'}, {"GAA", 'E'}, {"GAG", 'E'},
+    {"UGU", 'C'}, {"UGC", 'C'}, {"UGA", '*'}, {"UGG", 'W'},
+    {"CGU", 'R'}, {"CGC", 'R'}, {"CGA", 'R'}, {"CGG", 'R'},
+    {"AGU", 'S'}, {"AGC", 'S'}, {"AGA", 'R'}, {"AGG", 'R'},
+    {"GGU", 'G'}, {"GGC", 'G'}, {"GGA", 'G'}, {"GGG", 'G'},
 });
 constexpr auto codon_table = tessera::make_map(codons);
 
@@ -321,7 +320,7 @@ constexpr std::uint64_t digest() const noexcept;         // 已解布局的指�
 consteval bool verify() const;                           // 每个 Key 都找得到，且各占一个槽
 ```
 
-`verify()` 是 `consteval`，只能在编译期跑：`static_assert(table.verify())` 等于免费复查一遍解出来的布局。`digest()` 覆盖 seed、bucket word 与槽位顺序上的 Key，用 `static_assert` 就能把布局钉住。
+`verify()` 是 `consteval`，只能在编译期运行：`static_assert(table.verify())` 可以免费复查求解出的布局。`digest()` 混合 seed、bucket word 以及按槽位顺序排列的每个 Key 的表哈希，可用 `static_assert` 固定布局；它是指纹布局，不覆盖映射值。
 
 ### 查找
 
@@ -342,7 +341,7 @@ constexpr const Value& at(const Query& query) const;
 
 `contains` 等价于 `find(query) != end()`；`count` 返回 0 或 1；不存在时 `find` 返回 `end()`，`at` 抛出 `tessera::out_of_range`。没有 `operator[]`。
 
-`safe_query<Key, Query, Hash = default_hash<Key>, KeyEqual = std::equal_to<>>` 接受精确的 Key；对非算术 Key，接受两个策略都接受的任意 `Query`；对字符串 Key，接受任何可转成 `std::string_view` 的 `Query`。算术与枚举 Key 只接受精确的 Key 类型，所以 `int` Key 上的 `find(1LL)` 会被拒绝，需要时请显式 cast。没有非模板的 `find(const Key&)` 重载。不要求 nothrow，它只决定条件 `noexcept`。
+`safe_query<Key, Query, Hash = default_hash<Key>, KeyEqual = std::equal_to<>>` 接受精确的 Key；对非算术 Key，接受两个策略都接受的任意 `Query`。使用默认策略时，字符串 Key 因此可接受任何可转成 `std::string_view` 的 `Query`。算术与枚举 Key 只接受精确的 Key 类型，所以 `int` Key 上的 `find(1LL)` 会被拒绝，需要时请显式 cast。没有非模板的 `find(const Key&)` 重载。不要求 nothrow，它只决定条件 `noexcept`。
 
 ### 相等
 
@@ -414,85 +413,45 @@ int main() {
 
 C++26 里这两种异常都能在常量求值中抛出和捕获；未捕获的 throw 会让编译失败。
 
-## 桶数
+## 桶数与元数据
 
-尾置的 `Buckets` 参数决定表里存多少个位移对。
+`Buckets` 是表中保存的位移对数量，因此 `N / Buckets` 是平均每桶的 Key 数。默认取最接近 `N / 3` 的 2 的幂。桶数为 2 的幂时，选桶只需移位；其他数量需要一次 fast-range 乘法。桶更少意味着元数据更小、编译期搜索更难；桶更多意味着元数据更大、搜索更容易。`Buckets` 可以大于 `N`；非空表至少需要一个桶。搜索耗尽工作预算时，`make_map` 会抛出 `construction_error`，并提示提高 `Buckets` 或编译器上限。
 
 ```cpp
+#include <tessera/tessera.hpp>
+#include <array>
+#include <print>
+#include <string_view>
+
+using namespace std::literals;
+
 constexpr auto items = std::to_array<std::pair<std::string_view, int>>({
     {"OK", 200}, {"CREATED", 201}, {"NOT FOUND", 404}});
 
-// 三个 Key 配两个位移对。
+// 三个 Key 配两个桶（为了传入 Buckets，需要显式写出 Hash 和 KeyEqual）。
 constexpr auto compact = tessera::make_map<std::string_view, int, 3,
-                                           tessera::default_hash<std::string_view>,
-                                           std::equal_to<>, 2>(items);
+    tessera::default_hash<std::string_view>, std::equal_to<>, 2>(items);
 static_assert(decltype(compact)::bucket_count == 2);
+static_assert(compact.verify());
+
+int main() {
+    std::println("{} buckets, {} metadata bytes, {:.2f} bits/key",
+                 decltype(compact)::bucket_count,
+                 decltype(compact)::metadata_bytes,
+                 decltype(compact)::metadata_bits_per_key());
+}
+// 输出：
+// 2 buckets, 12 metadata bytes, 32.00 bits/key
 ```
 
-N=1024、`uint64_t` Key 的独立微基准，交替五轮：
-
-| Buckets | hit | miss |
-|---|---:|---:|
-| 256（默认，2 的幂） | 3.08 ns | 2.78 ns |
-| 255 | 3.43 ns | 3.14 ns |
-| 257 | 3.42 ns | 3.14 ns |
-
-**桶数取 2 的幂时，选桶就是一次移位**；其他任何桶数都要做一次 fast-range 乘法 —— 上表约 10% 的差距就是这么来的。所以默认值取最接近 `N / 3` 的 2 的幂，手写 `Buckets` 时也应该取 2 的幂。
-
-`Buckets` 小到 `N / 4` 都能稳定建成 —— 整数 Key 一直验到 N=131072，变长字符串 Key 在 N=1024 与 N=4096 上也都求解成功。再稀疏就会耗尽 work budget，几秒内抛出带明确建议的 `construction_error`，而不是把常量求值额度烧光。`Buckets` 大于 `N` 也合法，但只是徒增空桶。
-
-### 为什么 miss 和 hit 差不多贵
-
-CHD 只存位移对，没有桶级过滤器：缺键会读一次 entry，再由完整 Key 比较拒掉。对 minimal 表来说这也是唯一的拒绝方式 —— 没有「算出的位置落在未用尾部」这种便宜路径，那是留了空槽的 2 的幂表才有的。这是 minimal 的代价，也是下面基准里 miss 一列贴近 hit 一列的原因。
-
-## 基准测试
-
-### 真实词汇表
-
-`benchmarks/tessera_datasets.cpp` 在三个真实词汇表上与其他库对比（各自的自然规模）：元素（92 个 1~2 字符键）、密码子（64 个 3 字符键）、股票代码（135 个 1~5 字符键）。Google Benchmark，GCC 16.2 `-O2`，2394 MHz 机器，三轮取最小，单位 ns/query：
-
-| 数据集 | | tessera | frozen | unordered_dense | std::unordered_map | std::map |
-|---|---|---:|---:|---:|---:|---:|
-| elements | hit | 10.10 | **9.01** | 12.45 | 25.26 | 34.70 |
-| elements | miss | 7.07 | **4.61** | 7.20 | 19.71 | 22.72 |
-| codons | hit | **8.59** | 12.02 | 12.89 | 27.59 | 36.38 |
-| codons | miss | 6.83 | **6.55** | 7.38 | 23.34 | 29.69 |
-| tickers | hit | **8.86** | 11.70 | 13.31 | 27.07 | 42.04 |
-| tickers | miss | 5.70 | **4.76** | 6.96 | 21.90 | 26.06 |
-
-hit 路径上 Tessera 在较大的词汇表上领先，92 个元素的表上略输 frozen。miss 路径上全面落后于 frozen，原因就是上面那条结构性说明；frozen 付出的代价是体积。
-
-### 合成键
-
-`benchmarks/tessera_benchmarks.cpp`，N=1024，均匀 hit/miss 流量，单位 ns/query：
-
-| 键 | hit | miss |
-|---|---:|---:|
-| `uint32_t` | 2.54 | 2.33 |
-| 16 字节 `string_view` | 8.73 | 7.15 |
-
-### 对象大小
-
-N=1024，完整 `sizeof(map)`：
-
-| 键 | tessera | frozen | unordered_dense（对象 + 索引） |
-|---|---:|---:|---:|
-| `int` → `int` | 9224 | 24584 | 19520 |
-| 16 字节 `string_view` → `int` | 25608 | 40968 | 35904 |
-
-Tessera 的元数据是 `Buckets * sizeof(bucket word) + 8`：256 个 2 字节的 bucket word 加一个 seed。entry 本身是 `N * sizeof(std::pair<Key, Value>)`。
-
-## 编译期成本
-
-建表是常量求值，而且它就是编译时间的主体：大表在 `-O0` 与 `-O2` 下耗时几乎相同，因为活儿在构造里，不在代码生成里。GCC 16.2 `-O2` 下单张 16384 键整数表约 17 s。hashing 不是瓶颈 —— 16384 次 `table_hash` 只占 1.6 s，其余时间都在求解器的 scratch 数组上搬数据。
-
-大表可能需要放宽常量求值额度：GCC 用 `-fconstexpr-ops-limit`，Clang 用 `-fconstexpr-steps`，MSVC 用 `/constexpr:steps`。
+bucket word 取能容纳该桶偏移量（`bit_width(N - 1)` 位）和 8 位乘数的最小类型（`uint8_t`、`uint16_t`、`uint32_t`、`uint64_t` 之一）。`metadata_bytes = Buckets * sizeof(bucket word) + 8`，其中多出的 8 字节是 seed；`metadata_bits_per_key()` 返回元数据每 Key 的位数，空表为 0。
 
 ## 限制
 
 - `make_map` 只能在编译期用。Key 和 mapped value 必须是常量表达式友好的类型；需要堆分配的长 `std::string` 值和 `std::unique_ptr` 值无法持久放进 C++26 常量表达式。
 - `std::string_view` Key 不拥有字符，被引用的文本必须比 map 活得久。
-- 重复 Key，以及共享同一个 64 位 hash 的不同 Key，都会以 `tessera::construction_error` 拒绝。
+- 重复 Key，以及共享同一个 64 位哈希的不同 Key，都会以 `tessera::construction_error` 拒绝。
+- 大表可能需要提高常量求值上限：GCC 用 `-fconstexpr-ops-limit`，Clang 用 `-fconstexpr-steps`，MSVC 用 `/constexpr:steps`。
 - 迭代顺序未指定。
 - 没有安装包配置；按 [安装](#安装) 一节直接用头文件或 CMake target。
 
@@ -505,16 +464,6 @@ cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/ci --parallel 4
 ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo
-```
-
-benchmark 套件是 opt-in 的，会拉取固定版本的第三方源码：
-
-```bash
-cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DTESSERA_BUILD_TESTS=OFF -DTESSERA_BUILD_DEMO=OFF -DTESSERA_BUILD_BENCHMARKS=ON
-cmake --build build/bench --target tessera_datasets tessera_bench_1024 --parallel 4
-./build/bench/tessera_datasets
-./build/bench/tessera_bench_1024 --benchmark_filter='^tessera/'
 ```
 
 ## 许可
