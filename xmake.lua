@@ -12,9 +12,6 @@ set_languages("c++26")
 set_warnings("all", "extra", "pedantic")
 
 add_requires("gtest 1.17.0", {optional = true})
-add_requires("benchmark 1.9.5", {optional = true})
-add_requires("frozen 1.2.0", {optional = true})
-add_requires("unordered_dense v5.4.0", {optional = true})
 
 target("tessera_demo")
     set_kind("binary")
@@ -35,35 +32,3 @@ target("tessera_tests")
     -- The randomized N=4096 table exceeds GCC's default constant-evaluation
     -- allowance; CMake passes the same option to this target.
     add_cxflags("-fconstexpr-ops-limit=1000000000")
-
--- One size per target keeps compile-time work bounded. CMake builds the full
--- 64..16384 sweep; this target is the quick N=1024 Google Benchmark comparison.
-target("tessera_benchmark")
-    set_kind("binary")
-    add_files("benchmarks/tessera_benchmarks.cpp")
-    add_includedirs("include")
-    add_defines("TESSERA_BENCH_N=1024")
-    -- Several compile-time tables in one translation unit exceed GCC's default
-    -- constant-evaluation allowance.
-    add_cxflags("-fconstexpr-ops-limit=1000000000")
-    add_packages("benchmark", "frozen", "unordered_dense")
-
--- Real vocabularies: chemical elements, RNA codons and stock tickers.
-target("tessera_datasets")
-    set_kind("binary")
-    add_files("benchmarks/tessera_datasets.cpp")
-    add_includedirs("include", "src")
-    add_defines("TESSERA_DATASETS_WITH_FROZEN=1")
-    add_cxflags("-fconstexpr-ops-limit=1000000000")
-    add_packages("benchmark", "frozen", "unordered_dense")
-
--- Multi-dimensional workload suite (variable-length keys, mixed skewed traffic).
--- CMake's tessera_scenarios_<N> targets build the complete 256/4096/16384 sweep.
-target("tessera_scenarios")
-    set_kind("binary")
-    add_files("benchmarks/tessera_scenarios.cpp")
-    add_includedirs("include")
-    add_defines("TESSERA_SCENARIO_N=1024")
-    -- Four datasets plus compile-time frozen tables exceed GCC's default budget.
-    add_cxflags("-fconstexpr-ops-limit=1000000000")
-    add_packages("benchmark", "frozen", "unordered_dense")

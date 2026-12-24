@@ -354,7 +354,7 @@ bucket word 取能容纳该桶偏移量（`bit_width(N - 1)` 位）和 8 位乘�
 
 ### 与其他静态 map 的差异
 
-Tessera 属于静态完美哈希家族，和 [PTHash](https://arxiv.org/abs/2102.11686)、[Frozen](https://github.com/serge-sans-paille/frozen)、[PtrHash](https://arxiv.org/abs/2502.15539)、[static_maps](https://arxiv.org/abs/2602.22506) 处在同一类问题里。下面的表比较 API 取舍；更长的设计调研见 [`docs/compile-time-perfect-hash-research.md`](docs/compile-time-perfect-hash-research.md)。
+Tessera 属于静态完美哈希家族，和 [PTHash](https://arxiv.org/abs/2102.11686)、[Frozen](https://github.com/serge-sans-paille/frozen)、[PtrHash](https://arxiv.org/abs/2502.15539)、[static_maps](https://arxiv.org/abs/2602.22506) 处在同一类问题里。下面的表比较 API 取舍。
 
 | | **Tessera** | [Frozen](https://github.com/serge-sans-paille/frozen) | [static_maps](https://arxiv.org/abs/2602.22506) |
 |---|---|---|---|
@@ -598,7 +598,7 @@ ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo
 ```
 
-`TESSERA_BUILD_TESTS` 与 `TESSERA_BUILD_DEMO` 默认开启；`TESSERA_BUILD_BENCHMARKS` 默认关闭，打开后才会构建 `benchmarks/` 里的可选对照套件。CMake 为测试目标打开 `-fconstexpr-ops-limit=1000000000`（GCC；其他编译器使用各自的选项）。
+`TESSERA_BUILD_TESTS` 与 `TESSERA_BUILD_DEMO` 默认开启。CMake 为测试目标打开 `-fconstexpr-ops-limit=1000000000`（GCC；其他编译器使用各自的选项）。
 
 `tests/tessera_tests.cpp` 用 `static_assert` 固定编译期契约，并用 GoogleTest 覆盖运行期查找与异常、未命中时的完整 Key 比较、随机输入下的布局与查找、长字符串与 move-only 值、字符串哈希和相等比较的逐字节覆盖，以及不同桶数下每个 Key 都恰好被找到一次。
 
@@ -611,9 +611,7 @@ include/tessera/detail/        构表求解、布局、哈希、策略与配置
 src/main.cpp                   std::print 演示：元素表、密码子表、股票表
 src/datasets.hpp               演示使用的数据集
 tests/tessera_tests.cpp        GoogleTest 套件与编译期断言
-benchmarks/                    可选的 Google Benchmark 对照与场景套件
-docs/                          编译期完美哈希设计调研
-CMakeLists.txt                 CMake 构建、测试与可选基准
+CMakeLists.txt                 CMake 构建、测试与演示
 xmake.lua                      可选的本地 xmake 构建
 ```
 

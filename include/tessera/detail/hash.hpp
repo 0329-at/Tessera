@@ -157,8 +157,7 @@ inline constexpr std::array<std::uint64_t, 18> medium_secrets{
 
 // This path is inlined into the out-of-line over16 dispatcher below, never into
 // a short-key lookup. Putting its eight possible blocks in every hot lookup,
-// despite never taking them for <=16-byte keys, slowed the N=1024 synthetic
-// benchmark's string16 hit path by roughly 6% and miss by roughly 10%.
+// despite never taking them for <=16-byte keys, would only grow the hot code.
 TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t hash_bytes_medium(std::string_view text) noexcept {
     constexpr auto block = [](std::string_view bytes, std::size_t offset,
                               std::uint64_t first_secret, std::uint64_t second_secret) {

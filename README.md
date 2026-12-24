@@ -355,7 +355,7 @@ The bucket word uses the smallest of `uint8_t`, `uint16_t`, `uint32_t` and `uint
 
 ### Differences from other static maps
 
-Tessera belongs to the static perfect-hashing family, next to [PTHash](https://arxiv.org/abs/2102.11686), [Frozen](https://github.com/serge-sans-paille/frozen), [PtrHash](https://arxiv.org/abs/2502.15539) and [static_maps](https://arxiv.org/abs/2602.22506). The table below compares API choices; the longer design survey is in [`docs/compile-time-perfect-hash-research.md`](docs/compile-time-perfect-hash-research.md).
+Tessera belongs to the static perfect-hashing family, next to [PTHash](https://arxiv.org/abs/2102.11686), [Frozen](https://github.com/serge-sans-paille/frozen), [PtrHash](https://arxiv.org/abs/2502.15539) and [static_maps](https://arxiv.org/abs/2602.22506). The table below compares API choices.
 
 | | **Tessera** | [Frozen](https://github.com/serge-sans-paille/frozen) | [static_maps](https://arxiv.org/abs/2602.22506) |
 |---|---|---|---|
@@ -599,7 +599,7 @@ ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo
 ```
 
-`TESSERA_BUILD_TESTS` and `TESSERA_BUILD_DEMO` default to `ON`; `TESSERA_BUILD_BENCHMARKS` is `OFF` by default and only builds the optional comparison suite in `benchmarks/` when enabled. CMake passes `-fconstexpr-ops-limit=1000000000` to the test target on GCC; other compilers use their respective option.
+`TESSERA_BUILD_TESTS` and `TESSERA_BUILD_DEMO` default to `ON`. CMake passes `-fconstexpr-ops-limit=1000000000` to the test target on GCC; other compilers use their respective option.
 
 `tests/tessera_tests.cpp` pins the compile-time contract with `static_assert` and uses GoogleTest to cover run-time lookup and errors, full key comparison on misses, random layouts and lookups, long strings and move-only values, byte-for-byte coverage of string hashing and equality, and finding every key exactly once across bucket counts.
 
@@ -612,9 +612,7 @@ include/tessera/detail/        table builder, layout, hashing, policies and conf
 src/main.cpp                   std::print demo: elements, codons and tickers
 src/datasets.hpp               datasets used by the demo
 tests/tessera_tests.cpp        GoogleTest suite and compile-time assertions
-benchmarks/                    optional Google Benchmark comparison and scenario suites
-docs/                          research note on compile-time perfect hashing
-CMakeLists.txt                 CMake build, tests and optional benchmarks
+CMakeLists.txt                 CMake build, tests and demo
 xmake.lua                      optional local xmake build
 ```
 

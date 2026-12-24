@@ -1,7 +1,7 @@
 #ifndef TESSERA_SRC_DATASETS_HPP
 #define TESSERA_SRC_DATASETS_HPP
 
-// Three real vocabularies used by the demo and by the dataset benchmarks.
+// Three real vocabularies used by the demo.
 // They are plain constexpr arrays, so a table over them is built during
 // constant evaluation like any other.
 

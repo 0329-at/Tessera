@@ -5,9 +5,8 @@
 //
 // The short-string hash and the key comparison are force-inlined into every
 // lookup.  The medium/long string paths and their dispatcher are deliberately
-// kept out of the per-lookup instruction stream: inlining the medium path into
-// short-key lookups, which never take it, cost about 6% on hits and 10% on
-// misses in the N=1024 synthetic benchmark.
+// kept out of the per-lookup instruction stream: short-key lookups never take
+// the medium path, so inlining it there would only grow the hot code.
 
 #if defined(_MSC_VER)
 #define TESSERA_DETAIL_FORCE_INLINE __forceinline

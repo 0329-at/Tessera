@@ -2,6 +2,10 @@
 .xmake/
 build/
 
+# Removed research/benchmark material; do not commit it again
+/docs/
+/benchmarks/
+
 # Local editor/agent caches and generated compilation database
 .memsearch/
 compile_commands.json
