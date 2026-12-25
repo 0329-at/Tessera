@@ -2,18 +2,20 @@
 #define TESSERA_TESSERA_HPP
 
 // Tessera: a constexpr, read-only minimal-perfect-hash map built entirely in
-// constant evaluation.  For a fixed key set, make_map runs the CHD construction
-// (hash, displace, compress) and stores only its result: one displacement pair
-// per bucket.  A lookup hashes the key once, multiplies by the table's seed,
-// reads one bucket word and turns that pair into a slot, then verifies the
-// complete key.  There is no probe loop, no empty slot and no rank array.
+// constant evaluation.
+//
+// For a fixed key set, make_map runs the PHastR construction (rotated layouts,
+// Vigna, arXiv:2610.17833): keys hash to an odd number of buckets, each bucket
+// has an 8-bit seed choosing one of four layouts and a rotation, and keys of
+// buckets that could not be placed are bumped to smaller following levels.
+// A lookup hashes the key once, reads one seed, computes a slot, and verifies
+// the complete key.  There is no probe loop and no empty slot.
 //
 // This header is the single entry point; the pieces live in tessera/detail/.
 
 #include <tessera/detail/builder.hpp>
 #include <tessera/detail/config.hpp>
 #include <tessera/detail/hash.hpp>
-#include <tessera/detail/layout.hpp>
 #include <tessera/detail/policy.hpp>
 #include <tessera/detail/solver.hpp>
 #include <tessera/exceptions.hpp>
@@ -22,6 +24,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -30,21 +33,6 @@ namespace tessera {
 
 namespace detail {
 struct map_builder;
-
-// Default bucket count: the power of two nearest to N / 3, so a bucket holds
-// about three keys.  The power of two matters on the lookup path: selecting a
-// bucket is then a shift, where any other count costs a fast-range multiply.
-// Fewer buckets means less metadata; more buckets means an easier compile-time
-// search.  Ties round down, towards more buckets.
-constexpr std::size_t default_bucket_count(std::size_t slots) noexcept {
-    if (slots == 0) return 0;
-    const std::size_t target = slots / 3;
-    if (target == 0) return 1;
-    std::size_t low = 1;
-    while (low * 2 <= target) low *= 2;
-    const std::size_t high = low * 2;
-    return (high - target < target - low) ? high : low;
-}
 }
 
 /// A compile-time-built minimal-perfect-hash map.
@@ -57,37 +45,25 @@ constexpr std::size_t default_bucket_count(std::size_t slots) noexcept {
 /// types must be default constructible.  A std::string_view key does not own its
 /// text: the referenced characters must outlive the map.
 ///
-/// Buckets is the number of displacement pairs the table stores, and with it the
-/// metadata size.  It defaults to the power of two nearest N / 3, so a bucket
-/// holds about three keys.  A power of two turns bucket selection into a shift;
-/// any other count costs a fast-range multiply on the lookup path.  Fewer
-/// buckets shrinks the metadata and makes the compile-time search harder.
+/// The layout is the PHastR bucketed placement: the first level has 8-bit
+/// seeds and four layouts per bucket; buckets that cannot be placed get seed
+/// zero and their keys are bumped to a smaller following level.  The first
+/// level uses exactly N slots, and the slots of the following levels are
+/// remapped to the holes it leaves.  The number of levels, their geometry and
+/// the touched metadata are all solved at compile time.
 template <class Key, class Value, std::size_t N,
           class Hash = default_hash<Key>,
-          class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class KeyEqual = std::equal_to<>>
 class constexpr_map {
-    static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
-    static_assert(Buckets < (std::numeric_limits<std::uint32_t>::max)());
-    static_assert(N == 0 || Buckets >= 1,
-                  "a non-empty map needs at least one bucket");
-    static_assert(std::default_initializable<Hash>,
-                  "Hash must be default constructible");
-    static_assert(std::default_initializable<KeyEqual>,
-                  "KeyEqual must be default constructible");
-    using bucket_word_type = typename detail::bucket_word_layout<N>::type;
+    using layout_type = detail::phastr_layout_state<N>;
 
     std::array<std::pair<Key, Value>, N> entries_;
-    std::array<bucket_word_type, Buckets> bucket_words_;
-    std::uint64_t seed_ = 0;
+    layout_type layout_{};
 
     constexpr constexpr_map(std::array<std::pair<Key, Value>, N> entries,
-                           std::array<bucket_word_type, Buckets> bucket_words,
-                           std::uint64_t seed)
+                            layout_type layout)
         noexcept(std::is_nothrow_move_constructible_v<std::pair<Key, Value>>)
-        : entries_(std::move(entries)),
-          bucket_words_(std::move(bucket_words)),
-          seed_(seed) {}
+        : entries_(std::move(entries)), layout_(std::move(layout)) {}
 
     friend struct detail::map_builder;
 
@@ -103,69 +79,78 @@ public:
     using const_iterator = typename std::array<value_type, N>::const_iterator;
     using iterator = const_iterator;
 
-    /// Number of buckets, i.e. of bucket words the table stores.
-    static constexpr size_type bucket_count = Buckets;
+    /// Bytes of the metadata kept in the object (entries excluded).  The
+    /// following-level seed and remap arrays reserve some slack for a given N;
+    /// that reserved space is included.
+    static constexpr size_type metadata_bytes = sizeof(layout_type);
 
-    /// Bytes of metadata: the bucket words plus the seed.  The entries
-    /// themselves are N * sizeof(value_type).
-    static constexpr size_type metadata_bytes =
-        Buckets * sizeof(bucket_word_type) + sizeof(std::uint64_t);
-
-    /// Metadata in bits per key, 0 for an empty map.
     static constexpr double metadata_bits_per_key() noexcept {
         return N == 0 ? 0.0
-                      : static_cast<double>(metadata_bytes * 8) /
-                            static_cast<double>(N);
+                      : static_cast<double>(metadata_bytes * 8) / static_cast<double>(N);
     }
 
-    /// A fingerprint of the solved layout: the seed, the bucket words and the
-    /// keys in slot order.  Equal key sets built by the same implementation
-    /// agree; a different layout does not.  Constant-evaluable, so it can pin
-    /// a layout down in a static_assert.
+    /// A fingerprint of the solved layout and the key order in slot space.
     constexpr std::uint64_t digest() const noexcept {
         std::uint64_t state = 1469598103934665603ULL;
         const auto mix = [&state](std::uint64_t value) noexcept {
             state ^= value;
             state *= 1099511628211ULL;
         };
-        mix(seed_);
-        for (const auto word : bucket_words_) mix(static_cast<std::uint64_t>(word));
+        const auto mix_geometry = [&mix](const detail::phastr_geometry& geometry) noexcept {
+            mix(geometry.buckets);
+            mix(geometry.num_slices);
+            mix(geometry.l_mask);
+            mix(geometry.scale);
+        };
+        mix_geometry(layout_.first_geometry);
+        mix(layout_.level_count);
+        for (const auto seed : layout_.first_seeds) mix(seed);
+        for (std::uint32_t i = 0; i < layout_.extra_seed_used; ++i)
+            mix(layout_.extra_seeds[i]);
+        for (std::uint32_t i = 0; i < layout_.level_count; ++i) {
+            const detail::phastr_level_params& p = layout_.levels[i];
+            mix_geometry(p.geometry);
+            mix(p.offset);
+            mix(p.first_seed);
+            mix(p.salt);
+        }
+        for (std::uint32_t i = 0; i < layout_.remap_size; ++i) mix(layout_.remap[i]);
         for (const auto& entry : entries_) mix(detail::table_hash<Hash, Key>(entry.first));
         return state;
     }
 
-    /// Re-checks the solved layout: every stored key is found, and each at its
-    /// own slot.  consteval, so it can only ever run at compile time; use it
-    /// as static_assert(table.verify()) on tables that matter.
+    /// Replays every lookup in constant evaluation and checks that the slots
+    /// form a permutation.  Use static_assert(table.verify()).
     consteval bool verify() const {
-        std::array<bool, N> seen{};
-        for (const auto& entry : entries_) {
-            const size_type index = find_index(entry.first);
-            if (index == N || seen[index]) return false;
-            seen[index] = true;
+        if constexpr (N == 0) {
+            return true;
+        } else {
+            std::array<bool, N> seen{};
+            for (const auto& entry : entries_) {
+                const size_type index = find_index(entry.first);
+                if (index == N || seen[index]) return false;
+                seen[index] = true;
+            }
+            return true;
         }
-        return true;
     }
 
     constexpr size_type size() const noexcept { return N; }
     constexpr bool empty() const noexcept { return N == 0; }
-
     constexpr const_iterator begin() const noexcept { return entries_.begin(); }
     constexpr const_iterator end() const noexcept { return entries_.end(); }
     constexpr const_iterator cbegin() const noexcept { return entries_.cbegin(); }
     constexpr const_iterator cend() const noexcept { return entries_.cend(); }
 
-    // Equality compares the key/value mapping, not slot order.  It is available
-    // when Value itself is equality-comparable.
     friend constexpr bool operator==(const constexpr_map& lhs, const constexpr_map& rhs)
         requires requires(const Value& a, const Value& b) {
             { static_cast<bool>(a == b) };
-        } {
+        }
+    {
         for (const auto& entry : lhs.entries_) {
             const auto match = rhs.find(entry.first);
-            if (match == rhs.end() || !static_cast<bool>(match->second == entry.second)) {
+            if (match == rhs.end() || !static_cast<bool>(match->second == entry.second))
                 return false;
-            }
         }
         return true;
     }
@@ -195,9 +180,8 @@ public:
         requires safe_query<Key, Query, Hash, KeyEqual>
     constexpr const Value& at(const Query& query) const {
         const size_type index = find_index(query);
-        if (index == N) {
+        if (index == N)
             throw out_of_range{"tessera::constexpr_map::at: key not found"};
-        }
         return entries_[index].second;
     }
 
@@ -210,28 +194,19 @@ private:
         if constexpr (N == 0) {
             return N;
         } else {
-            const std::uint64_t hash = detail::table_hash<Hash, Key>(query);
-            const std::uint64_t mixed = hash * seed_;
-            using word_layout = detail::bucket_word_layout<N>;
-            const detail::split_hash split = detail::split_table_hash<N, Buckets>(mixed);
-            const std::uint64_t word = bucket_words_[split.bucket];
-            const std::uint64_t offset = word & word_layout::offset_mask;
-            const std::uint64_t multiplier =
-                (word >> word_layout::offset_bits) & word_layout::multiplier_mask;
-            // The offset rides inside the reduction: the 32-bit wrap-around
-            // does the modulus, so there is no conditional subtract.
-            const std::size_t slot = detail::reduce_to_range<N>(
-                static_cast<std::uint32_t>(split.f1 * static_cast<std::uint32_t>(multiplier) +
-                                           split.f2 +
-                                           static_cast<std::uint32_t>(offset << word_layout::offset_shift)));
-            const size_type index = static_cast<size_type>(slot);
-            if (!detail::keys_equal<Key, KeyEqual>(entries_[index].first, query)) {
-                return N;
-            }
+            const std::uint64_t first = detail::table_hash<Hash, Key>(query);
+            const size_type index = detail::phastr_slot_for_hash(layout_, first);
+            if (index >= N) return N;
+            if (!detail::keys_equal<Key, KeyEqual>(entries_[index].first, query)) return N;
             return index;
         }
     }
 
+    static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
+    static_assert(std::default_initializable<Hash>,
+                  "Hash must be default constructible");
+    static_assert(std::default_initializable<KeyEqual>,
+                  "KeyEqual must be default constructible");
     static_assert(safe_query<Key, Key, Hash, KeyEqual>,
                   "Key must be usable with Hash and KeyEqual");
 };
@@ -239,14 +214,20 @@ private:
 namespace detail {
 
 struct map_builder {
-    template <class Key, class Value, std::size_t N, class Hash, class KeyEqual,
-              std::size_t Buckets>
+    template <class Key, class Value, std::size_t N, class Hash, class KeyEqual>
     static constexpr auto build(std::array<std::pair<Key, Value>, N> entries) {
-        auto layout = build_layout<Key, Hash, KeyEqual, N, Buckets>(
+        phastr_solution<N> solution = phastr_build<Key, Hash, KeyEqual, N>(
             [&entries](std::size_t i) -> const Key& { return entries[i].first; });
-        permute_items(entries, layout.ranked_sources);
-        return constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>{
-            std::move(entries), std::move(layout.bucket_words), layout.seed};
+        if constexpr (std::is_move_assignable_v<std::pair<Key, Value>>) {
+            permute_items(entries, solution.slot_sources);
+            return constexpr_map<Key, Value, N, Hash, KeyEqual>{
+                std::move(entries), std::move(solution.layout)};
+        } else {
+            auto permuted = reorder_items(entries, solution.slot_sources,
+                                          std::make_index_sequence<N>{});
+            return constexpr_map<Key, Value, N, Hash, KeyEqual>{
+                std::move(permuted), std::move(solution.layout)};
+        }
     }
 };
 
@@ -259,36 +240,30 @@ struct map_builder {
 ///   constexpr auto mass = tessera::make_map(items);
 ///   constexpr auto table = tessera::make_map<std::string_view, double, 3,
 ///                                            MyHash, MyEqual>(items);
-///   constexpr auto compact = tessera::make_map<std::string_view, double, 3,
-///                                              MyHash, MyEqual, 1>(items);
 ///
 /// A braced list cannot deduce N, so build the std::array first (for example
 /// with std::to_array).  Everything is solved at compile time: make_map is
 /// consteval and has no runtime counterpart.  Use a C array overload for a C
 /// array of std::pair entries; make_map<Key, Value>() builds the empty map.
 template <class Key, class Value, std::size_t N,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
 consteval auto make_map(std::array<std::pair<Key, Value>, N> items)
-    -> constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets> {
-    return detail::map_builder::build<Key, Value, N, Hash, KeyEqual, Buckets>(
-        std::move(items));
+    -> constexpr_map<Key, Value, N, Hash, KeyEqual> {
+    return detail::map_builder::build<Key, Value, N, Hash, KeyEqual>(std::move(items));
 }
 
 template <class Key, class Value, std::size_t N,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
 consteval auto make_map(const std::pair<Key, Value> (&items)[N])
-    -> constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets> {
-    return detail::map_builder::build<Key, Value, N, Hash, KeyEqual, Buckets>(
+    -> constexpr_map<Key, Value, N, Hash, KeyEqual> {
+    return detail::map_builder::build<Key, Value, N, Hash, KeyEqual>(
         detail::copy_items<Key, Value, N>(items, std::make_index_sequence<N>{}));
 }
 
 template <class Key, class Value,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = 0>
-consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual, Buckets> {
-    return detail::map_builder::build<Key, Value, 0, Hash, KeyEqual, Buckets>(
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
+consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual> {
+    return detail::map_builder::build<Key, Value, 0, Hash, KeyEqual>(
         std::array<std::pair<Key, Value>, 0>{});
 }
 

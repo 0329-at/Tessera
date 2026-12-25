@@ -14,8 +14,8 @@
 using namespace std::literals;
 using namespace tessera_datasets;
 
-// One table per vocabulary.  N is deduced from the array; the default bucket
-// count is the power of two nearest N / 3.
+// One table per vocabulary.  N is deduced from the array; the PHastR layout
+// (seeds, levels and remap) is solved automatically at compile time.
 inline constexpr auto atomic_mass = tessera::make_map(elements);
 inline constexpr auto codon_table = tessera::make_map(codons);
 inline constexpr auto ticker_price = tessera::make_map(tickers);
@@ -59,8 +59,8 @@ std::string translate(std::string_view mrna) {
 }
 
 int main() {
-    std::print("atomic mass ({} elements, {} buckets)\n", atomic_mass.size(),
-               decltype(atomic_mass)::bucket_count);
+    std::print("atomic mass ({} elements, {} metadata bytes)\n", atomic_mass.size(),
+               decltype(atomic_mass)::metadata_bytes);
     for (std::string_view symbol : {"Fe"sv, "Au"sv, "Xx"sv}) {
         if (const auto it = atomic_mass.find(symbol); it != atomic_mass.end())
             std::print("  {:>2} -> {} u\n", symbol, it->second);
@@ -68,14 +68,14 @@ int main() {
             std::print("  {:>2} -> unknown element\n", symbol);
     }
 
-    std::print("\ntranslation ({} codons, {} buckets)\n", codon_table.size(),
-               decltype(codon_table)::bucket_count);
+    std::print("\ntranslation ({} codons, {} metadata bytes)\n", codon_table.size(),
+               decltype(codon_table)::metadata_bytes);
     // AUG UUU UGG UAA -> Met-Phe-Trp, then stop.
     std::print("  AUG UUU UGG UAA -> {}\n", translate("AUGUUUUGGUAA"sv));
     std::print("  AUGAUG -> {}\n", translate("AUGAUG"sv));
 
-    std::print("\ntickers ({} symbols, {} buckets)\n", ticker_price.size(),
-               decltype(ticker_price)::bucket_count);
+    std::print("\ntickers ({} symbols, {} metadata bytes)\n", ticker_price.size(),
+               decltype(ticker_price)::metadata_bytes);
     // An owning query type: lookup does not allocate.
     const std::string symbol = "NVDA";
     for (std::string_view query : {std::string_view{symbol}, "MSFT"sv, "NOPE"sv}) {

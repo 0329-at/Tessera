@@ -5,7 +5,7 @@
 
 [English](README.md) | **简体中文**
 
-Tessera 是一个 C++26、header-only（仅头文件）的**编译期最小完美哈希表**。给定固定 Key 集合，`tessera::make_map` 会在常量求值中完成整张表的构建——分桶、位移搜索、打包——最终只保存答案：每个桶一个位移对。运行时一次查找只做：哈希一次、乘以表的 seed、读取一个 bucket word、由位移对算出槽位，再校验完整 Key。
+Tessera 是一个 C++26、header-only（仅头文件）的**编译期最小完美哈希表**。给定固定 Key 集合，`tessera::make_map` 会在常量求值中完成整张表的构建——PHastR 的旋转 layout 分桶、位并行放置、bump 重映射——最终只保存答案：每桶一个 8-bit seed 与少量跨层元数据。运行时一次查找只做：哈希一次、读一个 seed、算一个槽位，再校验完整 Key。
 
 本文按上手与理解组织，签名按用途汇总在 [API 速查](#api-速查)。凡是标出“输出”的示例，都是可以直接编译运行的完整程序。
 
@@ -25,15 +25,15 @@ Tessera 是一个 C++26、header-only（仅头文件）的**编译期最小完�
 
 Key 集合固定时，常见选择仍是把 `std::unordered_map` 带到运行期：分配节点、计算哈希、处理冲突。即使整张表在 `constexpr` 中构造，运行时也可能带着桶数组、控制字节和空槽。固定的键集合并不需要这些。
 
-Tessera 把“找槽位”整体挪到编译期。它用 CHD（displacement-based perfect hashing，基于位移的完美哈希）求解一种 minimal perfect hash（最小完美哈希）：N 个 Key 恰好占满 N 个槽，槽位下标就是条目下标。
+Tessera 把“找槽位”整体挪到编译期。它用 PHastR（rotated-layout perfect hashing）求解一种 minimal perfect hash（最小完美哈希）：N 个 Key 恰好占满 N 个槽，槽位下标就是条目下标。
 
-- **查找是一次确定的计算。** 一次哈希、一次种子乘法、读一个 bucket word、做一次归约，再用完整 Key 比较收尾；没有探测循环，也没有回退。
-- **表里只留答案。** 每个桶只有一个打包的位移对；求解过程用到的哈希数组、桶表和空槽位图，都留在编译器的常量求值里。
-- **没有逐桶过滤器。** 不存在的 Key 也会算出槽位、读一个条目，再由完整 Key 比较拒绝。Tessera 不用 Bloom mask 或额外的 rank 数组换更短路径。
+- **查找是一次确定的计算。** 一次哈希、读一个 8-bit seed、按 layout 与 rotation 算一个槽位，再用完整 Key 比较收尾；少数被 bump 的 Key 会多走一层 remap。没有探测循环。
+- **表里只留答案。** 每个桶只有一个 8-bit seed；后续层参数与 remap 数组也很小；求解过程用到的哈希数组、桶表和位图，都留在编译器的常量求值里。
+- **没有逐桶过滤器。** 不存在的 Key 也会算出槽位、读一个条目，再由完整 Key 比较拒绝。Tessera 不用 Bloom mask 换更短路径。
 - **不可变，不分配。** 表由 `std::array` 组成，没有 `operator[]`、插入或删除；查找不分配内存，值也不能在表内修改。
 - **策略可替换。** `Hash` 和 `KeyEqual` 是模板参数；字符串键支持透明查询，算术键只接受精确的 Key 类型。
 
-代价是只适用于固定 Key 集合，N、桶数和策略都进入类型，并且需要 C++26。换来的是运行期没有探测、没有空槽，也没有内存分配。
+代价是只适用于固定 Key 集合，N 和策略进入类型，并且需要 C++26。换来的是运行期没有探测、没有空槽，也没有内存分配。
 
 ## 快速开始
 
@@ -109,7 +109,7 @@ int main() {
 | 项目 | 要求 |
 | ---- | ---- |
 | 语言标准 | C++26；测试使用编译期异常处理 |
-| 编译器 | GCC 16.2 已验证；CI 在 Ubuntu 26.04 上使用 GCC 16。Clang 与 MSVC 尚未验证：其标准库目前还不支持所需的编译期异常处理 |
+| 编译器 | GCC 16.2 已验证；CI 在 Ubuntu 26.04 上使用 GCC 16。目前仅支持 GCC，Clang 与 MSVC 尚未跟进 |
 | 构建本项目 | CMake 3.30+；xmake 是可选的本地构建路径 |
 | 第三方依赖 | 没有运行期依赖；测试由 CMake 获取 GoogleTest 1.17.0 |
 
@@ -274,24 +274,24 @@ int main() {
 
 ### 类型与约束
 
-`constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>` 把条目和求解出的布局一起按值保存在对象里：
+`constexpr_map<Key, Value, N, Hash, KeyEqual>` 把条目和求解出的 PHastR 布局一起按值保存在对象里：
 
 | 性质 | 约束 |
 | ---- | ---- |
 | 条目 | 恰好 `N` 个互不相同的 Key；重复 Key 以及共享同一个 64 位哈希的不同 Key 都会被拒绝 |
 | Key 类型 | 整数、枚举、`std::string`、`std::string_view`，或能被所选 `Hash`/`KeyEqual` 处理的类型。默认回退到 `std::hash<T>`，可用 `tessera::default_hash<T>` 特化定制 |
-| 存储 | `N` 个条目、`Buckets` 个 bucket word 和一个 seed，都是对象内的值成员；`string_view` Key 不拥有它指向的字符 |
+| 存储 | `N` 个条目，外加第一层 seed、后续层 seed、层参数和 remap 数组，都是对象内的值成员；`string_view` Key 不拥有它指向的字符 |
 | 可变性 | 只读：没有 `operator[]`、插入、删除或原地修改；`iterator` 与 `const_iterator` 相同 |
 | 创建 | 只能用 `make_map`（`consteval`）；没有公开的转换构造函数，拷贝/移动构造和赋值是隐式的 |
 | 迭代 | 按内部槽位顺序；具体顺序未指定，不保证与输入顺序相同 |
-| 比较 | `operator==` 比较 Key/Value 映射，不要求槽位顺序相同；`Buckets` 不同的表是不同类型 |
+| 比较 | `operator==` 比较 Key/Value 映射，不要求槽位顺序相同 |
 | 分配 | 查找与运行期使用不分配；表本身就是一个值对象 |
 
 ### 策略与查询安全
 
 `Hash` 和 `KeyEqual` 是 `N` 之后的模板参数，两者只需默认构造。对象不保存策略实例；每次调用使用 `Hash{}` 与 `KeyEqual{}`。
 
-- `Hash{}` 必须能以 `const Query&` 调用，返回值能转换成 `std::uint64_t`。如果结果本身已经充分混合，定义 `static constexpr bool is_avalanching = true;` 即可跳过额外的 MUM 归一化；否则会先做一次归一化。内置的整数、枚举和字符串哈希器已标记该标志。
+- `Hash{}` 必须能以 `const Query&` 调用，返回值能转换成 `std::uint64_t`。如果结果本身已经充分混合（至少 64 位），定义 `static constexpr bool is_avalanching = true;`，表会直接把它当作签名；否则会经过一次 SplitMix64 最终混合。内置的字符串哈希器已标记该标志；整数与枚举哈希器返回恒等值，由表负责最终混合。
 - `KeyEqual{}` 必须能以 `(const Key&, const Query&)` 调用，返回值能转换成 `bool`。
 - `safe_query<Key, Query, Hash, KeyEqual>` 是公开的 concept。对于算术与枚举 Key，`Query` 必须是精确的 Key 类型：`safe_query<int, long long>` 与 `safe_query<int, double>` 都为 `false`。需要转换时请显式 cast。
 - 对于非算术、非枚举 Key，`Query` 可以是另一个类型，只要 `Hash` 和 `KeyEqual` 都接受它。`std::string` / `std::string_view` Key 因此接受任何可转成 `std::string_view` 的查询：字符串字面量、`const char*`、`std::string` 与 `std::string_view` 可以互通。
@@ -301,56 +301,38 @@ int main() {
 
 ### 查找路径
 
-1. **计算 Key 的哈希。** `Hash` 产生 64 位。默认的整数、枚举和字符串哈希器标记为 `is_avalanching`，因此表会跳过额外的 MUM 归一化。
-2. **一次种子乘法。** `mixed = hash * seed`，其中 `seed` 是编译期选出的奇数 64 位乘数。高 32 位用于选桶，并作为加法分量 `f2`；低 32 位作为乘法分量 `f1`。
-3. **一个 bucket word。** 它保存该桶的位移对：一个偏移量和一个乘数。
-4. **一个槽位。** `slot = reduce(f1 * multiplier + f2 + (offset << shift))`，`reduce` 把 32 位值映射到 `[0, N)`。偏移量被放进归约内部是刻意的：32 位回绕会自动完成取模，不需要条件减法。
+本实现使用 [PHastR](https://arxiv.org/abs/2610.17833)（Vigna，2026）的桶布局：8-bit seed、四个 layout、slice 最长 1024 个槽、期望桶大小 4.25。少于 512 个 Key 的小表使用略密的桶因子（平均约 3.2 个 Key 一桶），以降低 seed 为零的 bump 比例。
+
+1. **签名。** `Hash` 给出 64 位值：标记 `is_avalanching` 的哈希直接使用，其余结果经过一次 SplitMix64 最终混合；结果就是 PHastR 的 64 位签名 `h`。
+2. **第一层。** 计算 128 位乘积 `h * B`：高 64 位是 bucket，低 64 位是 `lo`。读取 `first_seeds[bucket]`。
+3. **seed 非零。** seed 的低 2 位在四个 layout 中选一个（取 `lo` 的对应 16 位字段），其余位是 rotation；`slice = hi(h * num_slices)`，`slot = slice + ((lo >> (16 * (seed & 3))) + (seed << scale)) & (L - 1)`。所有量在编译期已固定。
+4. **seed 为零。** 这个桶被 bump。用由 `h` 派生的第二个哈希和每层不同的 salt 得到该层签名，逐层重复同样查找；找到非零 seed 后算出该层位置 `pos`，`slot = remap[offset + pos]`，映射回第一层留下的空槽。
 5. **校验。** 读取 `entries_[slot]`，比较完整 Key。
 
-没有逐桶过滤器：缺失 Key 仍会计算槽位、读取一个条目，再由完整 Key 比较拒绝。
+没有逐桶过滤器：缺失 Key 仍会算出槽位、读一个条目，再由完整 Key 比较拒绝。
 
 ### 编译期构造
 
-`make_map` 在常量求值中运行 CHD 求解器，只把结果写进表里。哈希数组、桶表和空槽位图等临时状态都使用固定大小的 `std::array`：求解器自身不分配堆内存。
+`make_map` 在常量求值中运行 PHastR 求解器；哈希数组、桶表、已用槽位位图和 remap 都是固定大小的 `std::array`，不使用堆。
 
-- **哈希。** 每个 Key 只通过 `Hash` 哈希一次；所有 seed 尝试复用这份结果。seed（奇数 64 位乘数）把每个 Key 拆成桶选择和两个槽位分量。
-- **分桶。** 高 32 位决定桶；桶按大小降序放置，同大小按桶下标。求解器会丢弃任何迫使同桶两个 Key 共用同一槽位分量的 seed。
-- **位移放置。** 单键桶无需搜索：乘数取 0 消去 `f1` 项，一个偏移量即可放置。多键桶最多尝试 16 个乘数；对每个乘数，偏移量由“让第一个成员落到下一个空槽”求出，再检查桶内其余 Key。桶内每个 Key 都必须落到互不相同的空槽。
-- **压缩。** 位移对按两个字段所需的最窄宽度打包进一个 bucket word；word 的元素类型取能容纳它的最小无符号整数类型。条目按槽位排名重排，使槽位下标就是条目下标。
-- **重试与诊断。** 一个 seed 放置失败就换下一个确定性 seed，最多 256 个。若某个 seed 因两个 Key 的 split 相同而失败，求解器会检查它们是相等的 Key，还是仅共享同一个 64 位哈希，并抛出对应的 `construction_error`。放置搜索另有 `256 * N` 次候选检查的工作预算；耗尽时错误信息会提示提高 `Buckets` 或编译器常量求值上限。
+- **分桶。** 第一层在 `N >= 512` 时 `B = round(N / 4.25) | 1`，更小的表用 `B = round(N / 3.2) | 1`（桶数必须为奇数，否则取 `lo` 的位不够均匀），`bucket = hi(h * B)`；`slice = hi(h * num_slices)`，其中 `num_slices = m + 1 - L`，`L = min(next_pow2(floor(m / 2) + 1), 1024)`。一个 Key 的槽位只能落在长度为 `L` 的 slice 中。
+- **位并行放置。** 已用槽位按 stride 分行保存。对一个 layout，所有 Key 的 64 个 rotation 的占用位经过循环移位后 OR，取反就得到所有可行 seed；再按“槽位到桶原点的距离对数之和”选择最优者。两个 Key 在同一 layout 下固定相撞（self-collision）时尝试下一个候选。一个 layout 的全部 rotation 一次位运算判完，而不是逐个 seed 试。
+- **bump 与 remap。** 放不下的桶 seed 记为 0，它的 Key 进入下一层；下一层用更少的 Key 重新分桶。第一层空出的槽（hole）按顺序写入 remap；后续层的每个槽通过 `remap[offset + pos]` 映射回这些洞。
+- **最后一级。** 剩余 Key 不超过 4096 时进入最后一级：期望桶大小降到 3，输出范围略大于 Key 数，salt 每次重试改变，不再 bump，确保所有 Key 都落位。
+- **排序与重排。** 桶按“桶大小权重 − 1024 × 桶下标”的优先级顺序放置。本实现用一次全局排序代替参考实现的 256 桶窗口（实测 bump 率基本相同）；条目最后按槽位重排，使槽位下标就是条目下标。
+- **诊断。** 构造开始时用开放寻址表检查 64 位签名是否重复：相等 Key 抛 `keys must be unique`，不同 Key 共享同一个哈希抛 `same 64-bit hash`。
 
-### 桶数与元数据
+### 元数据
 
-`Buckets` 是表中保存的位移对数量，因此 `N / Buckets` 是平均每桶的 Key 数。默认取最接近 `N / 3` 的 2 的幂。桶数为 2 的幂时，选桶只需移位；其他数量需要一次 fast-range 乘法。桶更少意味着元数据更小、编译期搜索更难；桶更多意味着元数据更大、搜索更容易。`Buckets` 可以大于 `N`；非空表至少需要一个桶。搜索耗尽工作预算时，`make_map` 会抛出 `construction_error`，并提示提高 `Buckets` 或编译器上限。
+`metadata_bytes` 是 `sizeof(detail::phastr_layout_state<N>)`，包含第一层 `B` 个 8-bit seed、后续层 seed 的定长容量、层参数槽位和 remap 的定长容量。容量按 N 预留了固定余量，所以统计的是对象实际保存的量，比“刚好用掉”的略大。`metadata_bits_per_key()` 返回 `metadata_bytes * 8 / N`，空表为 0。
 
-```cpp
-#include <tessera/tessera.hpp>
-#include <array>
-#include <print>
-#include <string_view>
-
-using namespace std::literals;
-
-constexpr auto a = tessera::make_map(std::array{
-    std::pair{"GET"sv, 1}, std::pair{"POST"sv, 2}});
-constexpr auto b = tessera::make_map(std::array{
-    std::pair{"POST"sv, 2}, std::pair{"GET"sv, 1}});
-static_assert(a == b);
-
-int main() {
-    std::println("{}", a == b ? "same mapping" : "different mapping");
-}
-// 输出：
-// same mapping
-```
-
-bucket word 取能容纳该桶偏移量（`bit_width(N - 1)` 位）和 8 位乘数的最小类型（`uint8_t`、`uint16_t`、`uint32_t`、`uint64_t` 之一）。`metadata_bytes = Buckets * sizeof(bucket word) + 8`，其中多出的 8 字节是 seed；`metadata_bits_per_key()` 返回元数据每 Key 的位数，空表为 0。
+实测：N=100,000 时 `metadata_bytes = 31,696`，即 **2.54 bits/key**。构造需要把 `-fconstexpr-ops-limit` 提到 1e9（500M 不够）；`100k` 约 108 s，`150k` 在 1e9 下仍超限。
 
 ### 自检与布局指纹
 
 `verify()` 是 `consteval`，只能在编译期调用：它把每个存储的 Key 再查一遍，要求每个都恰好落在自己的槽位。可以用 `static_assert(table.verify())` 作为求解结果的额外检查。
 
-`digest()` 是 64 位布局指纹，混合 seed、bucket word 以及按槽位顺序排列的每个 Key 的表哈希。它可在 `static_assert` 中固定由当前实现产生的布局；不覆盖映射值，也不应当作跨编译器、跨版本稳定的序列化格式。
+`digest()` 是 64 位布局指纹，混合第一层 seed、后续层参数、remap 以及按槽位顺序排列的每个 Key 的表哈希。它可在 `static_assert` 中固定由当前实现产生的布局；不覆盖映射值，也不应当作跨编译器、跨版本稳定的序列化格式。
 
 ### 与其他静态 map 的差异
 
@@ -358,8 +340,8 @@ Tessera 属于静态完美哈希家族，和 [PTHash](https://arxiv.org/abs/2102
 
 | | **Tessera** | [Frozen](https://github.com/serge-sans-paille/frozen) | [static_maps](https://arxiv.org/abs/2602.22506) |
 |---|---|---|---|
-| 哈希方案 | CHD 桶位移对 | CHD 风格的并行完美哈希 | Fredman 主表 + 次表 |
-| 持久状态 | `std::array` 条目、bucket word 与一个 seed | 固定数组 | `RaggedArray` |
+| 哈希方案 | PHastR：每桶 8-bit seed，四种 layout × rotation，bump 到后续层 | CHD 风格的并行完美哈希 | Fredman 主表 + 次表 |
+| 持久状态 | `std::array` 条目、第一层 seed、层参数与 remap 数组 | 固定数组 | `RaggedArray` |
 | 构造 | `consteval make_map(std::array)`，C++26 | `constexpr` 构造函数与 `make_unordered_map`，C++14 | 工厂与构造函数，C++23 |
 | 策略 | `Hash`、`KeyEqual` 模板参数 | hasher（`elsa`）与相等比较模板 | 可配置 size/space/salt；只覆盖部分 `std::unordered_map` 参数 |
 | 查询 Key | Key，或通过 `safe_query` 的透明 Query | 模板化 Key 类型 + 比较器 | 类似 `std::unordered_map` |
@@ -371,33 +353,29 @@ Tessera 属于静态完美哈希家族，和 [PTHash](https://arxiv.org/abs/2102
 
 ## API 速查
 
-按用途分组，只列关键签名。模板参数按 `Key, Value, N, Hash, KeyEqual, Buckets` 的顺序；`Buckets` 的默认值由 `N` 推导。
+按用途分组，只列关键签名。模板参数按 `Key, Value, N, Hash, KeyEqual` 的顺序；后两个有默认值。
 
 ### 类型与工厂
 
 ```cpp
 template <class Key, class Value, std::size_t N,
           class Hash = default_hash<Key>,
-          class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class KeyEqual = std::equal_to<>>
 class tessera::constexpr_map;
 
 template <class Key, class Value, std::size_t N,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
 consteval auto make_map(std::array<std::pair<Key, Value>, N> items)
-    -> constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>;
+    -> constexpr_map<Key, Value, N, Hash, KeyEqual>;
 
 template <class Key, class Value, std::size_t N,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
 consteval auto make_map(const std::pair<Key, Value> (&items)[N])
-    -> constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>;
+    -> constexpr_map<Key, Value, N, Hash, KeyEqual>;
 
 template <class Key, class Value,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = 0>
-consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual, Buckets>;
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
+consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual>;
 ```
 
 没有公开的转换构造函数，一律用 `make_map` 创建（拷贝/移动构造和赋值是隐式的）。空 map 用 `make_map<Key, Value>()`。
@@ -405,13 +383,12 @@ consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual, Bucket
 | 调用 | 说明 |
 | ---- | ---- |
 | `tessera::make_map(items)` | `items` 是 `std::array<std::pair<Key, Value>, N>`，全部模板参数自动推导 |
-| `tessera::make_map<Key, Value>(items)` | `N` 自动推导，`Hash`/`KeyEqual`/`Buckets` 用默认值 |
-| `tessera::make_map<Key, Value, N, Hash, KeyEqual>(items)` | 策略全部显式指定，桶数用默认 |
-| `tessera::make_map<Key, Value, N, Hash, KeyEqual, Buckets>(items)` | 显式指定桶数 |
+| `tessera::make_map<Key, Value>(items)` | `N` 自动推导，`Hash`/`KeyEqual` 用默认值 |
+| `tessera::make_map<Key, Value, N, Hash, KeyEqual>(items)` | 策略全部显式指定 |
 | `tessera::make_map(c_array)` | `std::pair<Key, Value>` 的 C 数组，`N` 自动推导 |
 | `tessera::make_map<Key, Value>()` | 空 map，`N == 0` |
 
-数组按值传入，左值被拷贝，右值被移动。`make_map` 是 `consteval`：运行时创建的数组传不进去。若显式指定 `Buckets`，也必须一并写出前面的 `Hash` 与 `KeyEqual`。
+数组按值传入，左值被拷贝，右值被移动。`make_map` 是 `consteval`：运行时创建的数组传不进去。若显式指定策略，需要把前面的模板参数一并写出。
 
 ### 成员类型
 
@@ -426,7 +403,6 @@ consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual, Bucket
 | `iterator` | 与 `const_iterator` 相同 |
 | `const_iterator` | 底层 `std::array<value_type, N>` 的 const 迭代器 |
 | `const_reference` | `const value_type&` |
-| `bucket_count` | `static constexpr` 成员，值等于 `Buckets` |
 
 ### 容量与迭代
 
@@ -444,14 +420,13 @@ constexpr const_iterator cend() const noexcept;
 ### 编译期自省
 
 ```cpp
-static constexpr size_type bucket_count;                 // == Buckets
-static constexpr size_type metadata_bytes;               // bucket word + seed
+static constexpr size_type metadata_bytes;               // 对象内的元数据字节数
 static constexpr double metadata_bits_per_key() noexcept;
 constexpr std::uint64_t digest() const noexcept;         // 已解布局的指纹
 consteval bool verify() const;                           // 每个 Key 都找得到，且各占一个槽
 ```
 
-`verify()` 是 `consteval`，只能在编译期运行：`static_assert(table.verify())` 可以复查求解出的布局。`digest()` 混合 seed、bucket word 以及按槽位顺序排列的每个 Key 的表哈希，可用 `static_assert` 固定布局；它是指纹布局，不覆盖映射值。
+`verify()` 是 `consteval`，只能在编译期运行：`static_assert(table.verify())` 可以复查求解出的布局。`digest()` 混合第一层 seed、后续层参数、remap 以及按槽位顺序排列的每个 Key 的表哈希，可用 `static_assert` 固定布局；它是指纹布局，不覆盖映射值。
 
 ### 默认哈希与查询约束
 
@@ -465,7 +440,7 @@ template <class Key, class Query,
 concept safe_query = /* ... */;
 ```
 
-`default_hash<T>` 对整数和枚举给出恒等哈希，对 `std::string` / `std::string_view` 使用自己的 64 位字符串哈希，其余类型回退到 `std::hash<T>`。它可以被特化；自定义 `Hash` 返回已经充分混合的值时，声明 `static constexpr bool is_avalanching = true;` 可跳过额外的 MUM 归一化。
+`default_hash<T>` 对整数和枚举给出恒等哈希（由表完成最终混合），对 `std::string` / `std::string_view` 使用自己已经充分混合的 64 位字符串哈希，其余类型回退到 `std::hash<T>`。它可以被特化；自定义 `Hash` 返回已经充分混合的 64 位值时，声明 `static constexpr bool is_avalanching = true;` 即可跳过 SplitMix64 最终混合。
 
 `safe_query` 接受精确的 `Key`；对非算术、非枚举 Key，还接受 `Hash` 和 `KeyEqual` 都能处理的任意 `Query`。`std::string` 与 `std::string_view` Key 因此可以接受任何可转成 `std::string_view` 的查询类型。算术与枚举 Key 只接受精确类型，例如 `int` Key 上的 `find(1LL)` 不能编译。约束细节见[策略与查询安全](#策略与查询安全)。
 
@@ -526,13 +501,13 @@ int main() {
 // out_of_range: tessera::constexpr_map::at: key not found
 ```
 
-`operator==` 通过 `KeyEqual` 比较映射，不要求槽位顺序相同，`Value` 必须支持 `==`。只有模板参数完全相同的两张表才能比较，所以 `Buckets` 不同的表是不同类型。
+`operator==` 通过 `KeyEqual` 比较映射，不要求槽位顺序相同，`Value` 必须支持 `==`。只有模板参数完全相同的两张表才能比较。
 
 ### 异常
 
 | 类型 | 基类 | 抛出时机 |
 | ---- | ---- | ---- |
-| `tessera::construction_error` | `std::logic_error` | `make_map` 失败：重复 Key、相同的 64 位 hash，或搜索预算耗尽 |
+| `tessera::construction_error` | `std::logic_error` | `make_map` 失败：重复 Key、相同的 64 位 hash，或元数据容量不足 |
 | `tessera::out_of_range` | `std::out_of_range` | `at()` 查询不存在 |
 
 ```cpp
@@ -546,32 +521,31 @@ using namespace std::literals;
 constexpr auto items = std::to_array<std::pair<std::string_view, int>>({
     {"OK", 200}, {"CREATED", 201}, {"NOT FOUND", 404}});
 
-// 三个 Key 配两个桶（为了传入 Buckets，需要显式写出 Hash 和 KeyEqual）。
+// N 之后的 Hash、KeyEqual 可替换；PHastR layout 由求解器自动决定。
 constexpr auto compact = tessera::make_map<std::string_view, int, 3,
-    tessera::default_hash<std::string_view>, std::equal_to<>, 2>(items);
-static_assert(decltype(compact)::bucket_count == 2);
+    tessera::default_hash<std::string_view>, std::equal_to<>>(items);
 static_assert(compact.verify());
 
 int main() {
-    std::println("{} buckets, {} metadata bytes, {:.2f} bits/key",
-                 decltype(compact)::bucket_count,
+    std::println("{} keys, {} metadata bytes, {:.2f} bits/key",
+                 compact.size(),
                  decltype(compact)::metadata_bytes,
                  decltype(compact)::metadata_bits_per_key());
 }
 // 输出：
-// 2 buckets, 12 metadata bytes, 32.00 bits/key
+// 3 keys, 616 metadata bytes, 1642.67 bits/key
 ```
 
 C++26 里这两种异常都能在常量求值中抛出和捕获；未捕获的 throw 会让编译失败。
 
 ## 常见坑
 
-1. **需要 C++26。** 测试依赖编译期异常处理；目前验证的是 GCC 16.2，CI 使用 Ubuntu 26.04 上的 GCC 16。Clang 和 MSVC 尚未验证。使用 `std::println` 的示例在 GCC 下还要链接 `stdc++exp`。
+1. **需要 C++26。** 测试依赖编译期异常处理；目前验证的是 GCC 16.2，CI 使用 Ubuntu 26.04 上的 GCC 16。目前仅支持 GCC，Clang 和 MSVC 尚未跟进。使用 `std::println` 的示例在 GCC 下还要链接 `stdc++exp`。
 2. **`make_map` 只能用于常量表达式。** 运行时创建的数组传不进去；花括号列表推不出 `N`，先建 `std::array`（例如 `std::to_array`）。需要堆分配的长 `std::string` 和 `std::unique_ptr` 值无法持久地留在 C++26 常量表达式里；`std::string_view` Key 只引用外部字符，那些字符必须比表活得久。
 3. **表是不可变的，也没有 `operator[]`。** 不能插入、删除或修改值；`iterator` 与 `const_iterator` 相同，解引用得到 const 引用。查找未命中时 `find` 返回 `end()`，需要异常语义时用 `at()`。
 4. **算术和枚举 Key 不接受隐式转换后的查询。** `int` Key 上的 `find(1LL)` 或 `find(1.0)` 会编译失败，请先 `static_cast<Key>(...)`。字符串 Key 则接受可转成 `std::string_view` 的查询类型。
-5. **重复 Key 和 64 位哈希碰撞会让构表失败。** `make_map` 抛出 `tessera::construction_error`，并在可能时区分重复 Key 与“不同 Key、相同 64 位哈希”。自定义 `Hash` 质量差时，表现可能是搜索预算耗尽，而不是悄悄丢键。
-6. **`Buckets` 太小会让编译期搜索失败。** 错误信息会提示提高 `Buckets` 或常量求值上限；也可以给编译器更大的预算（GCC `-fconstexpr-ops-limit`、Clang `-fconstexpr-steps`、MSVC `/constexpr:steps`）。`Buckets` 是类型的一部分，不同桶数的表不能互相赋值或比较。
+5. **重复 Key 和 64 位哈希碰撞会让构表失败。** `make_map` 在开始求解前检查 64 位签名：相等 Key 抛重复 Key 错误，不同 Key 共享同一签名抛“same 64-bit hash”错误。自定义 `Hash` 也受这条规则约束。
+6. **常量求值额度。** N=100,000 需要把 GCC 的 `-fconstexpr-ops-limit` 提到 1e9（默认 2^25；500M 仍不够；150,000 在 1e9 下还会超限）。本实现的后续层与 remap 容量按 N 预留；超出会抛 `construction_error`。
 7. **缺失的 Key 也要做完整比较。** 没有 Bloom mask 或额外过滤器：不存在的查询仍会算出槽位、读一个条目，再比较完整 Key，不要把它当成“不比较就能拒绝”的结构。
 8. **迭代顺序不是插入顺序。** 需要排序时请自行收集并排序；`digest()` 是布局指纹，不能代替 `operator==` 判断映射相等。
 9. **没有安装包配置。** 按[安装](#安装)一节直接复制头文件、用 `add_subdirectory` / `FetchContent` 或 xmake。
@@ -598,19 +572,22 @@ ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo
 ```
 
-`TESSERA_BUILD_TESTS` 与 `TESSERA_BUILD_DEMO` 默认开启。CMake 为测试目标打开 `-fconstexpr-ops-limit=1000000000`（GCC；其他编译器使用各自的选项）。
+`TESSERA_BUILD_TESTS` 与 `TESSERA_BUILD_DEMO` 默认开启。CMake 为测试目标打开 `-fconstexpr-ops-limit=1000000000`。
 
-`tests/tessera_tests.cpp` 用 `static_assert` 固定编译期契约，并用 GoogleTest 覆盖运行期查找与异常、未命中时的完整 Key 比较、随机输入下的布局与查找、长字符串与 move-only 值、字符串哈希和相等比较的逐字节覆盖，以及不同桶数下每个 Key 都恰好被找到一次。
+`tests/tessera_tests.cpp` 用 `static_assert` 固定编译期契约，并用 GoogleTest 覆盖公共 API 及其边界：空表/单元素表、异常与条件 `noexcept`、策略回退与抛异常策略、嵌入 NUL 与高位字节的字符串键、跨 0..320 长度的键表、511/512 桶几何边界、不可赋值值的构造与删除检查，以及桶公式与层几何的穷举不变量。
+
+`tests/hash_verification_test.cpp` 独立验证哈希算法本身：边界黄金向量（编译期与运行期一致）、与明文 short/medium 参考模型（0..288 B）及标准 XXH64 参考实现（>288 B）的差分对比、完备小域碰撞检查（全部 0/1/2 字节键以及四字节字母表长度 3..5）、全零/高位键的跨长度区分、逐位雪崩、`keys_equal` 在完备小字母表域上与 `std::string_view` 的等价性穷举，以及 secret 表的编译期不变量。
 
 ## 项目结构
 
 ```text
 include/tessera/tessera.hpp    公共入口：constexpr_map、make_map 与默认哈希
 include/tessera/exceptions.hpp  construction_error 与 out_of_range
-include/tessera/detail/        构表求解、布局、哈希、策略与配置
+include/tessera/detail/        构表求解（PHastR）、哈希、策略与配置
 src/main.cpp                   std::print 演示：元素表、密码子表、股票表
 src/datasets.hpp               演示使用的数据集
-tests/tessera_tests.cpp        GoogleTest 套件与编译期断言
+tests/tessera_tests.cpp        GoogleTest API/边界契约与编译期断言
+tests/hash_verification_test.cpp  哈希参考模型、穷举与不变量验证
 CMakeLists.txt                 CMake 构建、测试与演示
 xmake.lua                      可选的本地 xmake 构建
 ```

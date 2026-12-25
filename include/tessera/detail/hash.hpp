@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
-#include <type_traits>
 
 namespace tessera::detail {
 
@@ -27,59 +26,28 @@ constexpr std::uint64_t mix64(std::uint64_t x) noexcept {
     return x;
 }
 
-#if defined(__SIZEOF_INT128__)
+
 __extension__ using uint128_t = unsigned __int128;
-#endif
 
 // MUM: xor the high and low halves of a full 64x64 -> 128-bit product.
 // On x86-64 this is one `mul`; unlike a single multiply it mixes every input
-// bit into both ends of the result.  `mum_mix` below specialises it to the
-// table's normalizer; the short-string hash feeds both arbitrary operands.
+// bit into both ends of the result.  The short-string hash and the solver
+// feed both operands.
 struct wide_product {
     std::uint64_t low;
     std::uint64_t high;
 };
 
-// Portable, constexpr 64x64 -> 128-bit product. The musl-style limb split
-// below is also used to reproduce _umul128 during MSVC constant evaluation:
-// a map built at compile time must hash identically to one built at runtime.
+// constexpr 64x64 -> 128-bit product.  GCC evaluates this with one native
+// multiplication, both at run time and during constant evaluation.
 constexpr wide_product multiply_wide(std::uint64_t lhs, std::uint64_t rhs) noexcept {
-#if defined(__SIZEOF_INT128__)
     const uint128_t product = static_cast<uint128_t>(lhs) * rhs;
     return {static_cast<std::uint64_t>(product), static_cast<std::uint64_t>(product >> 64)};
-#else
-    const std::uint64_t lhs_low = static_cast<std::uint32_t>(lhs);
-    const std::uint64_t lhs_high = static_cast<std::uint32_t>(lhs >> 32);
-    const std::uint64_t rhs_low = static_cast<std::uint32_t>(rhs);
-    const std::uint64_t rhs_high = static_cast<std::uint32_t>(rhs >> 32);
-    const std::uint64_t low_product = lhs_low * rhs_low;
-    const std::uint64_t cross_low = lhs_low * rhs_high;
-    const std::uint64_t cross_high = lhs_high * rhs_low;
-    const std::uint64_t middle = (low_product >> 32) +
-                                 static_cast<std::uint32_t>(cross_low) +
-                                 static_cast<std::uint32_t>(cross_high);
-    return {static_cast<std::uint32_t>(low_product) | (middle << 32),
-            lhs_high * rhs_high + (cross_low >> 32) + (cross_high >> 32) + (middle >> 32)};
-#endif
 }
 
 constexpr std::uint64_t mum_pair(std::uint64_t lhs, std::uint64_t rhs) noexcept {
-#if defined(_MSC_VER) && defined(_M_X64)
-    if (!std::is_constant_evaluated()) {
-        unsigned __int64 high = 0;
-        const unsigned __int64 low = _umul128(lhs, rhs, &high);
-        return static_cast<std::uint64_t>(low) ^ static_cast<std::uint64_t>(high);
-    }
-#endif
     const wide_product product = multiply_wide(lhs, rhs);
     return product.low ^ product.high;
-}
-
-// XOR of the low and high halves of a 64x64 -> 128-bit product.  A single
-// multiply-and-fold spreads integer identities over the full 64-bit range.
-constexpr std::uint64_t mum_mix(std::uint64_t value,
-                                std::uint64_t constant = 0x9e3779b97f4a7c15ULL) noexcept {
-    return mum_pair(value, constant);
 }
 
 // General string hashing uses a one-shot XXH64 construction:
@@ -118,6 +86,19 @@ constexpr std::uint64_t load_le32(std::string_view text, std::size_t offset) noe
     }
 }
 
+constexpr std::uint64_t load_le16(std::string_view text, std::size_t offset) noexcept {
+    std::array<unsigned char, 2> bytes{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        bytes[i] = static_cast<unsigned char>(text[offset + i]);
+    }
+    const std::uint16_t word = std::bit_cast<std::uint16_t>(bytes);
+    if constexpr (std::endian::native == std::endian::big) {
+        return std::byteswap(word);
+    } else {
+        return word;
+    }
+}
+
 constexpr std::uint64_t xxh_round(std::uint64_t acc, std::uint64_t input) noexcept {
     acc += input * xxh_prime2;
     acc = std::rotl(acc, 31);
@@ -130,73 +111,73 @@ constexpr std::uint64_t xxh_merge(std::uint64_t acc, std::uint64_t value) noexce
 }
 
 // Hashing a variable-length key is on the lookup critical path: neither the
-// bucket nor the slot components are known until the complete key has been mixed.  The XXH64 path
+// bucket nor the slice position is known until the complete key has been mixed.  The XXH64 path
 // below is cheap per byte on long inputs, but its lanes and its tail are a
 // chain of dependent 64-bit multiplies.  A 26..82 byte key only repeats that
 // chain a handful of times, so latency, not throughput, dominates here.
 //
-// Medium keys (17..144 bytes) instead use independent sixteen-byte blocks,
+// Medium keys (17..288 bytes) instead use independent sixteen-byte blocks,
 // folded with XOR before one final MUM.  The first and last sixteen bytes are
 // always present, so every byte participates and no block reads outside the
-// key.  Interior blocks are covered by bounded checks (not a byte loop).  A
+// key.  Interior blocks are added while they end before the last block.  A
 // distinct secret per block makes swapping blocks distinguishable; XOR is
 // not the mixer here, MUM is.  Secrets are deterministic SplitMix outputs
 // with an odd low bit and at least four set bits in each byte, so sparse
 // structured keys still get good per-byte diffusion.  The construction follows
 // the independent-block idea documented by ankerl::unordered_dense/wyhash;
 // the constants and the code are specific to this header.  Inputs longer than
-// 144 bytes keep the streaming XXH64 path below.
-inline constexpr std::array<std::uint64_t, 18> medium_secrets{
+// 288 bytes keep the streaming XXH64 path below.
+inline constexpr std::array<std::uint64_t, 36> medium_secrets{
     0x1d59c7b9c3a56969ULL, 0x6e8e7574571e76e7ULL, 0xab6b2e6636ab6a4bULL,
     0x2eec4b67d469baefULL, 0x3347ca5333568ec9ULL, 0x974b8dba65a93a67ULL,
     0xe21e99f5a7dbe247ULL, 0x4b47c98bee2b3ee3ULL, 0xac5eef71963ee74bULL,
     0x786bd2aeb6d4b3e1ULL, 0x9e734bda5bc33333ULL, 0xc6ce6a1bde7e9635ULL,
     0xb7ba9f7efe5df293ULL, 0xfbf3d72769ad959dULL, 0xaee279cc74c39d93ULL,
     0xdc8e78ca9e8bf959ULL, 0x6b6c2fcfdd9bfd35ULL, 0x39c72763f0dfd57dULL,
+    0xbdeb8d63741fe7d9ULL, 0xb3aeeaf7fefa8bc5ULL, 0x7f33596e33a9f177ULL,
+    0xb23ad9767e724da7ULL, 0xdebf9b77b81ff577ULL, 0x9b4b3e359d872b2fULL,
+    0x5a6eca2b6bb2e535ULL, 0x1f9e1d7b2e743d95ULL, 0x9cbf47ad7dff5bafULL,
+    0x71dfebbc1e4fc569ULL, 0xe993718f563c8ee9ULL, 0x0fdcf6e4cd55de75ULL,
+    0xed72f9e7f4eac3c3ULL, 0x3539feff33e9d70fULL, 0x8b87dfcb9eb4eb5dULL,
+    0x4fdc3f79b3ce3a1fULL, 0xb6defaf087e47eedULL, 0x7ddedba975e9e863ULL,
 };
 
-// This path is inlined into the out-of-line over16 dispatcher below, never into
-// a short-key lookup. Putting its eight possible blocks in every hot lookup,
-// despite never taking them for <=16-byte keys, would only grow the hot code.
-TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t hash_bytes_medium(std::string_view text) noexcept {
-    constexpr auto block = [](std::string_view bytes, std::size_t offset,
-                              std::uint64_t first_secret, std::uint64_t second_secret) {
-        return mum_pair(load_le64(bytes, offset) ^ first_secret,
-                        load_le64(bytes, offset + 8) ^ second_secret);
-    };
-    constexpr auto secret = [](std::size_t index) {
-        return medium_secrets[index];
-    };
-    const std::size_t size = text.size();
-    std::uint64_t folded = block(text, 0, secret(0), secret(1));
-    folded ^= block(text, size - 16, secret(2), secret(3));
-    if (size > 32) {
-        folded ^= block(text, 16, secret(4), secret(5));
-        if (size > 48) {
-            folded ^= block(text, 32, secret(6), secret(7));
-            if (size > 64) {
-                folded ^= block(text, 48, secret(8), secret(9));
-                if (size > 80) {
-                    folded ^= block(text, 64, secret(10), secret(11));
-                    if (size > 96) {
-                        folded ^= block(text, 80, secret(12), secret(13));
-                        if (size > 112) {
-                            folded ^= block(text, 96, secret(14), secret(15));
-                            if (size > 128) {
-                                folded ^= block(text, 112, secret(16), secret(17));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+// One 16-byte block of a medium key.  Kept force-inlined: written as a local
+// lambda, GCC outlined it and turned every interior block into a call.
+TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t medium_block(std::string_view text,
+                                                                 std::size_t offset,
+                                                                 std::size_t secret_index) noexcept {
+    return mum_pair(load_le64(text, offset) ^ medium_secrets[secret_index],
+                    load_le64(text, offset + 8) ^ medium_secrets[secret_index + 1]);
+}
+
+TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t medium_finalize(std::uint64_t folded,
+                                                                   std::size_t size) noexcept {
     return mum_pair(folded ^ (medium_secrets[1] ^ static_cast<std::uint64_t>(size)),
                     medium_secrets[0] ^ std::uint64_t{0x9e3779b97f4a7c15});
 }
 
-// General path for long strings.  See hash_bytes below for the short-key
-// fast path used by ordinary identifiers and phrases.
+// Two blocks cover every byte of a 17..32-byte key.  This tier is inlined into
+// hash_bytes so those keys avoid the out-of-line dispatcher call.
+TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t hash_bytes_17_32(std::string_view text) noexcept {
+    const std::size_t size = text.size();
+    return medium_finalize(medium_block(text, 0, 0) ^ medium_block(text, size - 16, 2), size);
+}
+
+// This path is inlined into the out-of-line over16 dispatcher below, never into
+// a short-key lookup.  The first and last blocks are always present; interior
+// blocks are added while they end before the last block.
+TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t hash_bytes_medium(std::string_view text) noexcept {
+    const std::size_t size = text.size();
+    std::uint64_t folded = medium_block(text, 0, 0);
+    folded ^= medium_block(text, size - 16, 2);
+    for (std::size_t offset = 16; offset + 16 < size; offset += 16)
+        folded ^= medium_block(text, offset, 2 + offset / 8);
+    return medium_finalize(folded, size);
+}
+
+// General path for very long strings (over 288 bytes).  See hash_bytes below
+// for the short- and medium-key fast paths.
 constexpr std::uint64_t hash_bytes_long(std::string_view text) noexcept {
     const std::size_t size = text.size();
     std::size_t offset = 0;
@@ -247,22 +228,22 @@ constexpr std::uint64_t hash_bytes_long(std::string_view text) noexcept {
     return h;
 }
 
-// Keep both long-key paths out of the per-lookup instruction stream. The short
-// path stays a self-contained force-inlined function; a call here costs far less
-// than making every <=16-byte lookup carry the medium-path code.
+// Keep the 33-byte-and-up paths out of the per-lookup instruction stream.  A
+// call here costs far less than making every short-key lookup carry the
+// medium/long code; 17..32-byte keys have their own inline two-block tier.
 TESSERA_DETAIL_NOINLINE constexpr std::uint64_t hash_bytes_over16(std::string_view text) noexcept {
-    if (text.size() <= 144) return hash_bytes_medium(text);
+    if (text.size() <= 288) return hash_bytes_medium(text);
     return hash_bytes_long(text);
 }
 
 // Returns the same value for std::string and std::string_view keys, so
-// heterogeneous lookup keeps working.  The table uses the returned 64 bits
-// for its seeded split into the bucket lane and the two slot components.
+// heterogeneous lookup keeps working.  The 64-bit result is already
+// well-mixed and is used directly as the PHastR bucket/slice signature.
 //
 // Strings of at most 16 bytes are the common case for keys such as route or
 // status names.  They need neither the stripe loop nor an out-of-line call,
-// and one two-operand MUM covers every byte: the table's seeded multiply
-// supplies the following full-width mixing step.  Exactly 16 bytes have two
+// and one two-operand MUM covers every byte, mixing all of them into the
+// result.  Exactly 16 bytes have two
 // non-overlapping words; other short strings use overlapping first/last
 // words, with the length riding in the top byte of the second operand.
 // A shared, symmetric finalizer would lose any bit pattern that both
@@ -274,29 +255,32 @@ TESSERA_DETAIL_NOINLINE constexpr std::uint64_t hash_bytes_over16(std::string_vi
 // keys within one program always agree.
 TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t hash_bytes(std::string_view text) noexcept {
     const std::size_t size = text.size();
-    if (size > 16) return hash_bytes_over16(text);
+    if (size > 16) {
+        if (size <= 32) return hash_bytes_17_32(text);
+        return hash_bytes_over16(text);
+    }
     constexpr std::uint64_t seed = 0xa0761d6478bd642fULL;
     constexpr std::uint64_t secret = 0xe7037ed1a0b428dbULL;
-    if (size == 16) {
-        // Exactly two independent 64-bit words cover the key.  One 128-bit
-        // MUM mixes all sixteen bytes; the per-table odd seed multiplier
-        // supplies the following full-width mixing step.
-        return mum_pair(load_le64(text, 0) ^ secret,
-                        load_le64(text, 8) ^ seed);
-    }
     std::uint64_t first = 0;
     std::uint64_t last = 0;
     if (size >= 8) {
+        // Covers 8..16 bytes.  For size == 16 the overlapping loads are the
+        // two independent words of the key; the length in the top byte of
+        // the second operand keeps it distinct from shorter keys.
         first = load_le64(text, 0);
         last = load_le64(text, size - 8);
     } else if (size >= 4) {
         first = load_le32(text, 0);
         last = load_le32(text, size - 4);
     } else if (size != 0) {
-        const auto byte = [&text](std::size_t i) -> std::uint64_t {
-            return static_cast<unsigned char>(text[i]);
-        };
-        first = byte(0) | (byte(size / 2) << 8) | (byte(size - 1) << 16);
+        if (size == 1) {
+            first = static_cast<std::uint64_t>(static_cast<unsigned char>(text[0])) * 0x010101ULL;
+        } else {
+            // Same bits as byte(0) | byte(size / 2) << 8 | byte(size - 1) << 16:
+            // one 16-bit word load plus the final byte.
+            first = load_le16(text, 0) |
+                    (static_cast<std::uint64_t>(static_cast<unsigned char>(text[size - 1])) << 16);
+        }
     }
     // One MUM, not two: the length rides in the top byte of the second
     // operand, which is otherwise a constant, so it still separates keys of

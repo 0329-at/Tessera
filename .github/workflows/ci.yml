@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 # Tessera requires C++26 constexpr containers and constexpr exceptions
-# (P3372/P3068).  GCC 16 on Ubuntu 26.04 is the supported CI compiler;
-# MSVC and Clang are added once their standard libraries provide both.
+# (P3372/P3068).  GCC 16 on Ubuntu 26.04 is the supported CI compiler; Clang
+# and MSVC are not tracked yet.
 jobs:
   linux:
     name: Linux GCC 16

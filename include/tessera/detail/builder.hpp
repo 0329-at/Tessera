@@ -28,40 +28,35 @@ reorder_items(std::array<std::pair<Key, Value>, N>& items,
     return std::array<std::pair<Key, Value>, N>{std::move(items[order[I]])...};
 }
 
-// Rearrange items so that slot i holds the entry currently at order[i].
-//
-// The permutation runs in place, one cycle at a time: it needs neither a
-// second N-element array nor an N-way pack expansion, both of which are
-// expensive to instantiate and to evaluate for large tables.  It does need
-// move assignment; key/value types that only move-construct keep the
-// pack-expansion path.
+// Rearrange items in place so that slot i holds the entry currently at
+// order[i].  One cycle at a time needs neither a second N-element array nor an
+// N-way pack expansion, both of which are expensive to instantiate and to
+// evaluate for large tables.  Entries that are not move-assignable are rebuilt
+// by reorder_items instead; map_builder dispatches between the two paths.
 template <class Key, class Value, std::size_t N>
 constexpr void permute_items(std::array<std::pair<Key, Value>, N>& items,
                              const std::array<std::uint32_t, N>& order) {
-    if constexpr (std::is_move_assignable_v<std::pair<Key, Value>>) {
-        std::array<bool, N> done{};
-        for (std::size_t start = 0; start < N; ++start) {
-            if (done[start]) continue;
-            const std::size_t next = order[start];
-            if (next == start) {
-                done[start] = true;
-                continue;
-            }
-            std::pair<Key, Value> carried = std::move(items[start]);
-            std::size_t position = start;
-            while (true) {
-                done[position] = true;
-                const std::size_t source = order[position];
-                if (source == start) {
-                    items[position] = std::move(carried);
-                    break;
-                }
-                items[position] = std::move(items[source]);
-                position = source;
-            }
+    static_assert(std::is_move_assignable_v<std::pair<Key, Value>>);
+    std::array<bool, N> done{};
+    for (std::size_t start = 0; start < N; ++start) {
+        if (done[start]) continue;
+        const std::size_t next = order[start];
+        if (next == start) {
+            done[start] = true;
+            continue;
         }
-    } else {
-        items = reorder_items(items, order, std::make_index_sequence<N>{});
+        std::pair<Key, Value> carried = std::move(items[start]);
+        std::size_t position = start;
+        while (true) {
+            done[position] = true;
+            const std::size_t source = order[position];
+            if (source == start) {
+                items[position] = std::move(carried);
+                break;
+            }
+            items[position] = std::move(items[source]);
+            position = source;
+        }
     }
 }
 

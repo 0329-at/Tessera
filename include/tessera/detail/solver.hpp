@@ -1,26 +1,22 @@
 #ifndef TESSERA_DETAIL_SOLVER_HPP
 #define TESSERA_DETAIL_SOLVER_HPP
 
-// The compile-time CHD solver (compress, hash, displace).
+// PHastR: a compile-time minimal perfect hash function with rotated layouts.
 //
-// The map that follows is only the compiled result of this search:
+// The shape follows Vigna's PHastR (arXiv:2610.17833): keys are hashed into an
+// odd number of buckets, every bucket has an 8-bit seed, and a seed selects
+// one of four layouts plus a rotation.  All rotations of a layout are tested
+// in parallel by a bit mask, so the solver never walks a seed range one seed at
+// a time.  A bucket that cannot be placed gets seed zero; its keys are bumped
+// to the next level.  The slots of the following levels are remapped to the
+// holes left by the first level.
 //
-//   hash     one odd seed multiply splits every key into a bucket lane and the
-//            two slot components f1 and f2
-//   displace buckets are placed largest first; each bucket takes the first
-//            displacement pair (multiplier, offset) that sends all of its keys
-//            to distinct free slots, where a key's slot is
-//            reduce(f1 * multiplier + f2 + (offset << shift))
-//   compress the pair is packed into one word as narrow as its two fields
-//            allow, and the element type is the smallest that holds them
-//
-// The offset sits inside the reduction on purpose: the 32-bit wrap-around then
-// takes care of the modulus, so the lookup needs no conditional subtract.
-//
-// A seed that cannot be completed is abandoned whole and the next deterministic
-// seed is tried.  Nothing in this search remains at run time.
+// The implementation is self-contained: slices are powers of two up to 1024,
+// there are four layouts, seeds are 8 bits wide, and construction is the
+// single-threaded in-memory variant of the paper (which is what constexpr can
+// do).
 
-#include <tessera/detail/layout.hpp>
+#include <tessera/detail/hash.hpp>
 #include <tessera/detail/policy.hpp>
 #include <tessera/exceptions.hpp>
 
@@ -30,379 +26,617 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <numeric>
 
 namespace tessera::detail {
 
-inline constexpr std::uint32_t max_seed_attempts = 256;
+inline constexpr std::uint32_t phastr_layouts = 4;
+inline constexpr std::uint32_t phastr_log2_layouts = 2;
+inline constexpr std::uint32_t phastr_layout_bits = 16;
+inline constexpr std::uint32_t phastr_seed_bits = 8;
+inline constexpr std::uint32_t phastr_max_log2_slice = 10;
+inline constexpr std::uint32_t phastr_last_level_threshold = 4096;
+inline constexpr std::uint32_t phastr_last_level_attempts = 1000;
+inline constexpr std::size_t phastr_max_levels = 8;
+inline constexpr std::uint32_t phastr_origin_offset = 95;
+inline constexpr std::uint32_t phastr_log2_fraction = 24;
 
-// Multipliers tried per multi-key bucket.  The offset is not capped separately:
-// it walks the free slots, and the work budget below bounds the whole search.
-inline constexpr std::uint32_t max_multiplier_attempts = 16;
+inline constexpr std::uint64_t phastr_level_sig_constant = 0xE7037ED1A0B428DBULL;
+inline constexpr std::uint64_t phastr_second_constant = 0x5851F42D4C957F2DULL;
+inline constexpr std::uint64_t phastr_salt_constant = 0x9E3779B97F4A7C15ULL;
 
-// Every candidate the search inspects counts against this budget, so an
-// infeasible configuration fails quickly instead of burning the whole
-// constant-evaluation allowance first.
-inline constexpr std::uint64_t max_search_work_per_key = 256;
+// Priority weights used by the reference implementation for 8-bit seeds,
+// slices of 1024 and an expected bucket size of 4.25 (sizes 1..7).
 
-constexpr std::uint64_t seed_for_attempt(std::uint32_t attempt) noexcept {
-    return mix64(0x243f6a8885a308d3ULL +
-                 static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) | 1ULL;
-}
+inline constexpr std::array<std::int64_t, 7> phastr_weights{
+    -52000, 53315, 105861, 138629, 156944, 175176, 186591};
 
-// A non-zero odd multiplier for one bucket.  Odd keeps the product invertible
-// modulo 2^32, so the low bits of f1 keep their entropy.  The values are drawn
-// pseudo-randomly rather than in arithmetic order: evenly spaced multipliers
-// keep missing the last free slots.
-template <std::size_t Bits>
-constexpr std::uint32_t multiplier_for(std::uint64_t seed, std::uint32_t bucket,
-                                       std::uint32_t attempt) noexcept {
-    const std::uint64_t mixed =
-        mix64(seed + (static_cast<std::uint64_t>(bucket) << 32) + attempt);
-    return (static_cast<std::uint32_t>(mixed >> 32) &
-            ((std::uint32_t{1} << Bits) - 1)) |
-           1U;
-}
+// The geometry of one level: enough for both construction and a query.
+// The slot count m is not stored: l = l_mask + 1 and num_slices = m + 1 - l,
+// so slots() recovers it.  The log2 slice count only feeds construction.
+struct phastr_geometry {
+    std::uint32_t buckets = 1;
+    std::uint32_t num_slices = 1;
+    std::uint32_t l_mask = 0;
+    std::uint8_t scale = 0;
+    std::uint8_t log2_stride = 0;
+    std::uint8_t ring_len = 1;
 
-// Where a bucket starts walking free slots.  A per-bucket start spreads buckets
-// over the table instead of piling every search onto slot 0.
-constexpr std::uint32_t offset_start_for(std::uint64_t seed, std::uint32_t bucket,
-                                         std::uint32_t slots) noexcept {
-    return static_cast<std::uint32_t>(
-        mix64(seed ^ (static_cast<std::uint64_t>(bucket) * 0x9e3779b97f4a7c15ULL)) %
-        slots);
-}
-
-// The offset that sends an unreduced base to `slot`.  The reduction maps a
-// 32-bit value y to (y * Slots) >> 32, so the values landing on `slot` are a
-// window of width 2^32 / Slots; the smallest multiple of 2^shift inside it is
-// the answer.  `slot_step` is 2^32 / Slots, computed once per table: a
-// division per candidate would be the most expensive operation in the whole
-// search, and multiplying by the step lands within a fraction of a slot, which
-// is all this anchor needs.  The candidate is verified afterwards anyway.
-constexpr std::uint32_t offset_for(std::uint32_t base, std::size_t slot,
-                                   std::uint64_t slot_step, std::size_t shift) noexcept {
-    const std::uint64_t window = std::uint64_t{1} << 32;
-    const std::uint64_t unit = std::uint64_t{1} << shift;
-    const std::uint64_t want =
-        (static_cast<std::uint64_t>(slot) * slot_step + window - base) & (window - 1);
-    const std::uint64_t up = (want + unit - 1) & ~(unit - 1);
-    return static_cast<std::uint32_t>(up & (window - 1));
-}
-
-template <std::size_t Slots, std::size_t Buckets>
-struct layout_state {
-    using word_type = typename bucket_word_layout<Slots>::type;
-    std::array<word_type, Buckets> bucket_words{};
-    std::array<std::uint32_t, Slots> ranked_sources{};
-    std::uint64_t seed = 0;
+    constexpr std::uint32_t slots() const noexcept { return num_slices + l_mask; }
 };
 
-// Free slots as a bitmap, so a slot can be handed out in O(1) and the next free
-// slot at or after a position is a short word scan.
-template <std::size_t Slots>
-struct free_slot_bitmap {
-    static constexpr std::size_t word_count = (Slots + 63) / 64;
-    std::array<std::uint64_t, word_count> words{};
+struct phastr_level_params {
+    phastr_geometry geometry{};
+    std::uint32_t offset = 0;      // start of this level's slots in the remap
+    std::uint32_t first_seed = 0;  // start of its seeds in the following-level seed store
+    std::uint64_t salt = 0;
+};
 
-    constexpr free_slot_bitmap() noexcept {
-        for (std::size_t slot = 0; slot < Slots; ++slot)
-            words[slot / 64] |= std::uint64_t{1} << (slot % 64);
+// round(k / 4.25) | 1  (max 1 before forcing odd).  Small tables (fewer than
+// 512 keys) use more buckets (average bucket ~3.2 keys) so far fewer keys land
+// on the seed-zero bump path; larger tables keep the reference geometry.
+constexpr std::uint32_t phastr_default_buckets(std::size_t k) noexcept {
+    const std::uint64_t rounded =
+        k < 512 ? (static_cast<std::uint64_t>(k) * 5 + 8) / 16
+                : (static_cast<std::uint64_t>(k) * 8 + 17) / 34;
+    const std::uint64_t at_least_one = rounded == 0 ? 1 : rounded;
+    return static_cast<std::uint32_t>(at_least_one | 1ULL);
+}
+
+// round(k / 3.0) | 1, used by the last (non-bumping) level.
+constexpr std::uint32_t phastr_last_buckets(std::size_t k) noexcept {
+    const std::uint64_t rounded = (static_cast<std::uint64_t>(k) * 2 + 3) / 6;
+    const std::uint64_t at_least_one = rounded == 0 ? 1 : rounded;
+    return static_cast<std::uint32_t>(at_least_one | 1ULL);
+}
+
+constexpr phastr_geometry phastr_make_geometry(std::size_t k, std::size_t m,
+                                               bool last_level) noexcept {
+    const std::size_t target = m / 2 + 1;
+    std::uint32_t l = 1;
+    std::uint8_t log2_slice = 0;
+    while (l < target && log2_slice < phastr_max_log2_slice) {
+        l <<= 1;
+        ++log2_slice;
     }
+    phastr_geometry g{};
+    g.buckets = last_level ? phastr_last_buckets(k) : phastr_default_buckets(k);
+    g.num_slices = static_cast<std::uint32_t>(m) + 1 - l;
+    g.l_mask = l - 1;
+    g.scale = log2_slice > phastr_seed_bits
+                  ? static_cast<std::uint8_t>(log2_slice - phastr_seed_bits)
+                  : std::uint8_t{0};
+    const std::uint32_t stride_bits =
+        std::min<std::uint32_t>(phastr_log2_layouts + g.scale, log2_slice);
+    g.log2_stride = static_cast<std::uint8_t>(stride_bits);
+    g.ring_len = static_cast<std::uint8_t>(l >> stride_bits);
+    return g;
+}
 
-    constexpr void occupy(std::size_t slot) noexcept {
-        words[slot / 64] &= ~(std::uint64_t{1} << (slot % 64));
-    }
+constexpr std::uint64_t phastr_second_hash(std::uint64_t first) noexcept {
+    return mix64(first ^ phastr_second_constant);
+}
 
-    constexpr void release(std::size_t slot) noexcept {
-        words[slot / 64] |= std::uint64_t{1} << (slot % 64);
-    }
+constexpr std::uint64_t phastr_level_signature(std::uint64_t first, std::uint64_t second,
+                                               std::uint64_t salt) noexcept {
+    return mum_pair(first ^ salt, second ^ phastr_level_sig_constant);
+}
 
-    constexpr bool is_free(std::size_t slot) const noexcept {
-        return ((words[slot / 64] >> (slot % 64)) & 1U) != 0;
-    }
+constexpr std::uint64_t phastr_level_salt(std::uint32_t level, std::uint32_t attempt) noexcept {
+    return mum_pair(static_cast<std::uint64_t>(level) +
+                        (static_cast<std::uint64_t>(attempt) << 32),
+                    phastr_salt_constant);
+}
 
-    // Smallest free slot at or after start, wrapping past the end; Slots when
-    // the table has no free slot left.
-    constexpr std::size_t next_free_from(std::size_t start) const noexcept {
-        if constexpr (Slots == 0) {
-            return 0;
-        } else {
-            const std::size_t first_word = start / 64;
-            const std::uint64_t first_mask = ~std::uint64_t{0} << (start % 64);
-            const std::uint64_t head = words[first_word] & first_mask;
-            if (head != 0)
-                return first_word * 64 + static_cast<std::size_t>(std::countr_zero(head));
-            for (std::size_t w = first_word + 1; w < word_count; ++w)
-                if (words[w] != 0)
-                    return w * 64 + static_cast<std::size_t>(std::countr_zero(words[w]));
-            for (std::size_t w = 0; w <= first_word; ++w) {
-                const std::uint64_t tail =
-                    w == first_word ? (words[w] & ~first_mask) : words[w];
-                if (tail != 0)
-                    return w * 64 + static_cast<std::size_t>(std::countr_zero(tail));
-            }
-            return Slots;
+constexpr std::uint32_t phastr_bucket(std::uint64_t h, std::uint32_t buckets) noexcept {
+    return static_cast<std::uint32_t>(multiply_wide(h, buckets).high);
+}
+
+constexpr std::uint32_t phastr_position(std::uint64_t h, std::uint64_t lo,
+                                       std::uint8_t seed,
+                                       const phastr_geometry& g) noexcept {
+    const std::uint64_t offset =
+        (lo >> ((seed & 3u) * phastr_layout_bits)) +
+        (static_cast<std::uint64_t>(seed) << g.scale);
+    return static_cast<std::uint32_t>(multiply_wide(h, g.num_slices).high +
+                                      (offset & g.l_mask));
+}
+
+template <std::size_t N>
+struct phastr_layout_state {
+    static constexpr std::size_t first_bucket_count = phastr_default_buckets(N);
+    static constexpr std::size_t extra_seed_capacity =
+        N <= 4096 ? (N / 16 > 64 ? N / 16 : std::size_t{64}) : (N / 768 + 512);
+    static constexpr std::size_t remap_capacity =
+        N <= 4096 ? (N / 4 > 64 ? N / 4 : std::size_t{64}) : (N / 96 + 768);
+    phastr_geometry first_geometry{};
+    std::array<std::uint8_t, first_bucket_count> first_seeds{};
+    std::array<std::uint8_t, extra_seed_capacity> extra_seeds{};
+    std::array<phastr_level_params, phastr_max_levels> levels{};
+    std::uint8_t level_count = 0;
+    std::uint32_t extra_seed_used = 0;
+    std::array<std::uint32_t, remap_capacity> remap{};
+    std::uint32_t remap_size = 0;
+};
+
+template <std::size_t N>
+struct phastr_solution {
+    phastr_layout_state<N> layout{};
+    std::array<std::uint32_t, N> slot_sources{};
+};
+
+template <std::size_t N>
+constexpr std::uint32_t phastr_slot_for_hash(const phastr_layout_state<N>& layout,
+                                             std::uint64_t h) noexcept {
+    const phastr_geometry& g = layout.first_geometry;
+    const wide_product first_product = multiply_wide(h, g.buckets);
+    const std::uint8_t first_seed =
+        layout.first_seeds[static_cast<std::uint32_t>(first_product.high)];
+    if (first_seed != 0) return phastr_position(h, first_product.low, first_seed, g);
+    const std::uint64_t second = phastr_second_hash(h);
+    for (std::uint32_t i = 0; i < layout.level_count; ++i) {
+        const phastr_level_params& p = layout.levels[i];
+        const std::uint64_t sig = phastr_level_signature(h, second, p.salt);
+        const wide_product product = multiply_wide(sig, p.geometry.buckets);
+        const std::uint8_t seed =
+            layout.extra_seeds[p.first_seed + static_cast<std::uint32_t>(product.high)];
+        if (seed != 0) {
+            return layout.remap[p.offset +
+                                phastr_position(sig, product.low, seed, p.geometry)];
         }
     }
+    return static_cast<std::uint32_t>(N);
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t phastr_log2_fixed(std::uint32_t d) noexcept {
+    if (d <= 1) return 0;
+    std::uint32_t whole = static_cast<std::uint32_t>(std::bit_width(d) - 1);
+    std::uint64_t x = static_cast<std::uint64_t>(d) << (31 - whole);
+    std::uint32_t value = whole << phastr_log2_fraction;
+    for (std::uint32_t bit = 1; bit <= phastr_log2_fraction; ++bit) {
+        x = (x * x) >> 31;
+        if (x >= (std::uint64_t{1} << 32)) {
+            x >>= 1;
+            value |= std::uint32_t{1} << (phastr_log2_fraction - bit);
+        }
+    }
+    return value;
+}
+
+constexpr void phastr_fill_log2_table(std::array<std::uint32_t, 4096>& table,
+                                       std::uint32_t limit) noexcept {
+    for (std::uint32_t d = 1; d <= limit; ++d) table[d] = phastr_log2_fixed(d);
+}
+
+constexpr std::int64_t phastr_weight(std::uint32_t size) noexcept {
+    if (size <= 7) return phastr_weights[size == 0 ? 0 : size - 1];
+    const std::int64_t w = phastr_weights[6] + (phastr_weights[6] - phastr_weights[5]) *
+                                                   static_cast<std::int64_t>(size - 7);
+    return w < -(std::int64_t{1} << 40) ? -(std::int64_t{1} << 40)
+           : w > (std::int64_t{1} << 40) ? (std::int64_t{1} << 40)
+                                         : w;
+}
+
+// A bucket priority key, copied from the PHastR reference: size weight first,
+// then earlier bucket indices.  The low ten bits make the ordering total.
+constexpr std::int64_t phastr_priority(std::uint32_t size, std::uint32_t bucket) noexcept {
+    return (phastr_weight(size) - 1024LL * static_cast<std::int64_t>(bucket)) * 1024LL +
+           (1023 - static_cast<std::int64_t>(bucket & 1023));
+}
+
+template <class Key, class KeyEqual, std::size_t N, class KeyAt>
+constexpr void phastr_require_distinct_hashes(const std::array<std::uint64_t, N>& hashes,
+                                               KeyAt key_at) {
+    // Linear probing over indices into hashes.  A small open-addressed table is
+    // simpler than a sort and runs in expected O(N) steps in constexpr.
+    constexpr std::size_t table_capacity = []() constexpr {
+        std::size_t c = 2;
+        while (c < 2 * N) c <<= 1;
+        return c;
+    }();
+    std::array<std::uint32_t, table_capacity> slots{};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t h = hashes[i];
+        std::size_t p = static_cast<std::size_t>(mix64(h)) & (table_capacity - 1);
+        for (;;) {
+            const std::uint32_t at = slots[p];
+            if (at == 0) {
+                slots[p] = static_cast<std::uint32_t>(i + 1);
+                break;
+            }
+            const std::size_t j = at - 1;
+            if (hashes[j] == h) {
+                if (keys_equal<Key, KeyEqual>(key_at(j), key_at(i)))
+                    throw construction_error{"tessera: keys must be unique (duplicate key)"};
+                throw construction_error{"tessera: two keys share the same 64-bit hash"};
+            }
+            p = (p + 1) & (table_capacity - 1);
+        }
+    }
+}
+
+struct phastr_candidate {
+    std::uint64_t cost;
+    std::uint16_t code;
 };
 
-// A repeated 64-bit hash cannot be repaired by any seed.  Distinguish true
-// duplicate keys (the public uniqueness error) from two distinct keys that
-// happen to share a 64-bit hash.  Two keys with equal hashes always land in the
-// same bucket with the same f1 and f2, so this runs only when a seed is rejected
-// for that reason: never on the path that builds a table.
-template <class Key, class KeyEqual, std::size_t Slots, class KeyAt>
-constexpr void reject_duplicate_hashes(const std::array<std::uint64_t, Slots>& hashes,
-                                      KeyAt key_at) {
-    std::array<std::uint32_t, Slots> indices{};
-    std::iota(indices.begin(), indices.end(), std::uint32_t{0});
-    std::sort(indices.begin(), indices.end(), [&hashes](std::uint32_t a, std::uint32_t b) {
-        return hashes[a] < hashes[b] || (hashes[a] == hashes[b] && a < b);
-    });
-    for (std::size_t p = 0; p < Slots;) {
-        std::size_t q = p + 1;
-        while (q < Slots && hashes[indices[q]] == hashes[indices[p]]) ++q;
-        if (q - p > 1) {
-            for (std::size_t a = p; a < q; ++a) {
-                for (std::size_t b = a + 1; b < q; ++b) {
-                    if (keys_equal<Key, KeyEqual>(key_at(indices[a]), key_at(indices[b]))) {
-                        throw construction_error{"tessera: keys must be unique (duplicate key)"};
+template <class Key, class Hash, class KeyEqual, std::size_t N, class KeyAt>
+constexpr phastr_solution<N> phastr_build(KeyAt key_at) {
+    phastr_solution<N> solution{};
+    phastr_layout_state<N>& layout = solution.layout;
+    if constexpr (N == 0) {
+        return solution;
+    } else {
+        static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
+        using u8 = std::uint8_t;
+        using u32 = std::uint32_t;
+        using u64 = std::uint64_t;
+
+        std::array<u64, N> first_hash{};
+        for (std::size_t i = 0; i < N; ++i)
+            first_hash[i] = table_hash<Hash, Key>(key_at(i));
+
+        phastr_require_distinct_hashes<Key, KeyEqual, N>(first_hash, key_at);
+
+        const phastr_geometry first_geometry = phastr_make_geometry(N, N, false);
+        layout.first_geometry = first_geometry;
+
+        // Workspace reused by all levels.
+        std::array<u64, N> sig{};
+        std::array<u32, N> counts{};
+        std::array<u32, N + 1> starts{};
+        std::array<u32, N> cursor{};
+        std::array<u32, N> members{};
+        std::array<u32, N> order{};
+        std::array<u32, N> holes{};
+        std::array<u32, N> cur_keys{};
+        std::array<u32, N> next_keys{};
+        std::array<u64, (N + 63) / 64 + 1> used_plain{};
+        std::array<u64, (N + 63) / 64 + 128> used_rows{};
+        std::array<u32, 4096> log2_table{};
+        std::array<u32, 256> ring_first{};
+        std::array<u8, 256> ring_x{};
+        std::array<u64, phastr_layouts> free_masks{};
+        std::array<phastr_candidate, 256> candidates{};
+
+        auto build_level = [&](u32 k, const u64* sigs, const phastr_geometry& g,
+                               bool allow_bump, u8* seeds_out) -> bool {
+            const u32 buckets = g.buckets;
+            for (u32 b = 0; b < buckets; ++b) seeds_out[b] = 0;
+            for (u32 b = 0; b < buckets; ++b) counts[b] = 0;
+            for (u32 j = 0; j < k; ++j) ++counts[phastr_bucket(sigs[j], buckets)];
+            starts[0] = 0;
+            for (u32 b = 0; b < buckets; ++b) starts[b + 1] = starts[b] + counts[b];
+            for (u32 b = 0; b < buckets; ++b) cursor[b] = starts[b];
+            for (u32 j = 0; j < k; ++j) {
+                const u32 b = phastr_bucket(sigs[j], buckets);
+                members[cursor[b]++] = j;
+            }
+
+            u32 nonempty = 0;
+            for (u32 b = 0; b < buckets; ++b)
+                if (counts[b] != 0) order[nonempty++] = b;
+
+            // A global priority order was about as good for the bump rate as
+            // the reference's 256-bucket window in our measurements, and it
+            // is far cheaper under constant evaluation: one O(B log B) sort
+            // replaces millions of window rescans.
+            std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(nonempty),
+                      [&](u32 a, u32 b) {
+                          return phastr_priority(counts[a], a) >
+                                 phastr_priority(counts[b], b);
+                      });
+
+            const u32 stride_count = 1u << g.log2_stride;
+            const u32 row_bits = (g.slots() + stride_count - 1) / stride_count;
+            const u32 row_words = (row_bits + 63) / 64 + 1;
+            if (static_cast<std::uint64_t>(stride_count) * row_words > used_rows.size())
+                throw construction_error{"tessera: PHastR internal workspace too small"};
+            std::fill(used_rows.begin(), used_rows.end(), u64{0});
+            std::fill(used_plain.begin(), used_plain.end(), u64{0});
+
+            const u32 per_bucket = (g.num_slices + buckets - 1) / buckets;
+            const u32 max_distance = 95 + per_bucket + (g.l_mask + 1) + 3;
+            if (max_distance >= log2_table.size())
+                throw construction_error{"tessera: PHastR slice distance exceeds the log table"};
+            phastr_fill_log2_table(log2_table, max_distance);
+
+            const u32 ring_len = g.ring_len;
+            const u64 ring_mask = ring_len == 64 ? ~u64{0} : ((u64{1} << ring_len) - 1);
+
+            for (u32 oi = 0; oi < nonempty; ++oi) {
+                const u32 b = order[oi];
+                const u32 begin = starts[b];
+                const u32 size = counts[b];
+
+                // Every layout can address at most one slot per ring position;
+                // a bucket larger than a whole ring cannot be placed.
+                if (size > 64) {
+                    if (!allow_bump) return false;
+                    continue;
+                }
+
+                std::array<u64, phastr_layouts> blocked{};
+                const u32 first_slice = static_cast<u32>(
+                    (static_cast<u64>(b) * g.num_slices) / buckets);
+
+                for (u32 i = 0; i < size; ++i) {
+                    const u64 h = sigs[members[begin + i]];
+                    const wide_product product = multiply_wide(h, buckets);
+                    const u64 lo = product.low;
+                    const u32 slice = static_cast<u32>(multiply_wide(h, g.num_slices).high);
+                    for (u32 r = 0; r < phastr_layouts; ++r) {
+                        const u64 offset =
+                            ((lo >> (r * phastr_layout_bits)) +
+                             (static_cast<u64>(r) << g.scale)) &
+                            g.l_mask;
+                        const u32 first = slice + static_cast<u32>(offset & (stride_count - 1));
+                        const u32 x = static_cast<u32>(offset >> g.log2_stride);
+                        ring_first[i * phastr_layouts + r] = first;
+                        ring_x[i * phastr_layouts + r] = static_cast<u8>(x);
+
+                        const u32 row = first & (stride_count - 1);
+                        const u32 q0 = first >> g.log2_stride;
+                        const u64* row_base =
+                            used_rows.data() + static_cast<std::size_t>(row) * row_words;
+                        const u32 w = q0 >> 6;
+                        const u32 sh = q0 & 63;
+                        u64 ring = row_base[w] >> sh;
+                        if (sh != 0) ring |= row_base[w + 1] << (64 - sh);
+                        ring &= ring_mask;
+                        const u64 rotated =
+                            x == 0 ? ring : ((ring >> x) | (ring << (ring_len - x)));
+                        blocked[r] |= rotated & ring_mask;
                     }
                 }
-            }
-            throw construction_error{"tessera: two keys share the same 64-bit hash"};
-        }
-        p = q;
-    }
-}
 
-template <class Key, class Hash, class KeyEqual, std::size_t Slots, std::size_t Buckets,
-          class KeyAt>
-constexpr layout_state<Slots, Buckets> build_layout(KeyAt key_at) {
-    layout_state<Slots, Buckets> layout{};
-    if constexpr (Slots == 0) {
-        return layout;
-    } else {
-        static_assert(Buckets >= 1, "a non-empty map needs at least one bucket");
-        static_assert(Buckets < (std::numeric_limits<std::uint32_t>::max)());
-        static_assert(Slots < (std::numeric_limits<std::uint32_t>::max)());
+                u32 total = 0;
+                for (u32 r = 0; r < phastr_layouts; ++r) {
+                    free_masks[r] = ~blocked[r] & ring_mask;
+                    if (ring_len == 64 && r == 0) free_masks[r] &= ~u64{1};
+                    total += static_cast<u32>(std::popcount(free_masks[r]));
+                }
+                if (total == 0) {
+                    if (!allow_bump) return false;
+                    continue;
+                }
 
-        using word_layout = bucket_word_layout<Slots>;
-        constexpr std::uint64_t work_budget = max_search_work_per_key * Slots;
-        // One division per table; see offset_for.
-        constexpr std::uint64_t slot_step = (std::uint64_t{1} << 32) / Slots;
+                // When there are many free rotations, only the first free
+                // rotation of each wrap-delimited interval can be optimal
+                // (and rotations in an interval have equal collisions).
+                if (total > 32) {
+                    for (u32 r = 0; r < phastr_layouts; ++r) {
+                        u64 wraps = 1;
+                        for (u32 i = 0; i < size; ++i) {
+                            const u32 x = ring_x[i * phastr_layouts + r];
+                            const u32 j = (ring_len - x) & (ring_len - 1);
+                            wraps |= u64{1} << j;
+                        }
+                        u64 kept = 0;
+                        bool open = false;
+                        for (u32 j = 0; j < ring_len; ++j) {
+                            if ((wraps >> j) & 1) open = true;
+                            if (open && ((free_masks[r] >> j) & 1)) {
+                                kept |= u64{1} << j;
+                                open = false;
+                            }
+                        }
+                        free_masks[r] = kept;
+                    }
+                    total = 0;
+                    for (u32 r = 0; r < phastr_layouts; ++r)
+                        total += static_cast<u32>(std::popcount(free_masks[r]));
+                    if (total == 0) {
+                        if (!allow_bump) return false;
+                        continue;
+                    }
+                }
 
-        // Hashing a key is the only per-key work that survives every attempt.
-        std::array<std::uint64_t, Slots> hashes{};
-        for (std::size_t i = 0; i < Slots; ++i) {
-            hashes[i] = table_hash<Hash, Key>(key_at(i));
-        }
+                u32 candidate_count = 0;
+                for (u32 r = 0; r < phastr_layouts; ++r) {
+                    u64 bits = free_masks[r];
+                    while (bits != 0) {
+                        const u32 j = static_cast<u32>(std::countr_zero(bits));
+                        bits &= bits - 1;
+                        u64 cost = 0;
+                        for (u32 i = 0; i < size; ++i) {
+                            const u32 distance =
+                                ring_first[i * phastr_layouts + r] - first_slice +
+                                phastr_origin_offset;
+                            const u32 position =
+                                (static_cast<u32>(ring_x[i * phastr_layouts + r]) + j) &
+                                (ring_len - 1);
+                            cost += log2_table[distance + (position << g.log2_stride)];
+                        }
+                        candidates[candidate_count++] = {
+                            cost, static_cast<std::uint16_t>(r * 64 + j)};
+                    }
+                }
 
-        std::array<std::uint32_t, Slots> bucket_of_key{};
-        std::array<std::uint64_t, Slots> mixed_of_key{};
-        std::array<std::uint32_t, Buckets> counts{};
-        std::array<std::uint32_t, Buckets + 1> bucket_starts{};
-        std::array<std::uint32_t, Slots> bucket_members{};
-        std::array<std::uint32_t, Slots + 1> size_cursor{};
-        std::array<std::uint32_t, Buckets> bucket_order{};
-        std::array<std::uint32_t, Slots> owner{};  // slot -> source index + 1, zero = free
-        std::array<std::uint32_t, Buckets> offset{};
-        std::array<std::uint32_t, Buckets> multiplier{};
-        free_slot_bitmap<Slots> free_slots;
+                for (u32 i = 1; i < candidate_count; ++i) {
+                    const phastr_candidate key = candidates[i];
+                    u32 j = i;
+                    while (j > 0 &&
+                           (candidates[j - 1].cost > key.cost ||
+                            (candidates[j - 1].cost == key.cost &&
+                             candidates[j - 1].code > key.code))) {
+                        candidates[j] = candidates[j - 1];
+                        --j;
+                    }
+                    candidates[j] = key;
+                }
 
-        bool diagnosed = false;
-        std::uint64_t work = 0;
-
-        for (std::uint32_t attempt = 0; attempt < max_seed_attempts; ++attempt) {
-            const std::uint64_t seed = seed_for_attempt(attempt);
-
-            // --- hash: split every key into (bucket, f1, f2) and count sizes.
-            counts.fill(0);
-            std::uint32_t largest = 0;
-            for (std::size_t i = 0; i < Slots; ++i) {
-                const std::uint64_t mixed = hashes[i] * seed;
-                mixed_of_key[i] = mixed;
-                const std::uint32_t bucket =
-                    reduce_to_range<Buckets>(static_cast<std::uint32_t>(mixed >> 32));
-                bucket_of_key[i] = bucket;
-                const std::uint32_t size = ++counts[bucket];
-                if (size > largest) largest = size;
-            }
-
-            // Counting-sort the keys by bucket so each bucket is contiguous.
-            // bucket_starts doubles as the fill cursor and is shifted back
-            // afterwards, which saves one scratch array per attempt.
-            bucket_starts[0] = 0;
-            for (std::size_t b = 0; b < Buckets; ++b)
-                bucket_starts[b + 1] = bucket_starts[b] + counts[b];
-            for (std::size_t i = 0; i < Slots; ++i)
-                bucket_members[bucket_starts[bucket_of_key[i]]++] = static_cast<std::uint32_t>(i);
-            for (std::size_t b = Buckets; b != 0; --b) bucket_starts[b] = bucket_starts[b - 1];
-            bucket_starts[0] = 0;
-
-            // Two keys of one bucket with the same 64-bit split share f1 and
-            // f2, so no displacement pair can separate them: reject the seed
-            // before any placement work.
-            bool components_distinct = true;
-            for (std::size_t b = 0; b < Buckets && components_distinct; ++b) {
-                for (std::uint32_t p = bucket_starts[b]; p < bucket_starts[b + 1]; ++p) {
-                    for (std::uint32_t q = p + 1; q < bucket_starts[b + 1]; ++q) {
-                        if (mixed_of_key[bucket_members[p]] ==
-                            mixed_of_key[bucket_members[q]]) {
-                            components_distinct = false;
+                bool placed = false;
+                for (u32 ci = 0; ci < candidate_count && !placed; ++ci) {
+                    const u32 code = candidates[ci].code;
+                    const u32 r = code / 64;
+                    const u32 j = code % 64;
+                    std::array<u32, 64> slots{};
+                    bool distinct = true;
+                    for (u32 i = 0; i < size; ++i) {
+                        const u32 position =
+                            (static_cast<u32>(ring_x[i * phastr_layouts + r]) + j) &
+                            (ring_len - 1);
+                        const u32 slot =
+                            ring_first[i * phastr_layouts + r] +
+                            (position << g.log2_stride);
+                        slots[i] = slot;
+                        if ((used_plain[slot >> 6] >> (slot & 63)) & 1) {
+                            distinct = false;
                             break;
                         }
-                    }
-                    if (!components_distinct) break;
-                }
-            }
-            if (!components_distinct) {
-                if (!diagnosed) {
-                    diagnosed = true;
-                    reject_duplicate_hashes<Key, KeyEqual, Slots>(hashes, key_at);
-                }
-                continue;
-            }
-
-            // Largest buckets first, ties by bucket index: the classic CHD
-            // ordering.  The histogram and its offsets share one array.
-            size_cursor.fill(0);
-            for (std::size_t b = 0; b < Buckets; ++b) ++size_cursor[counts[b]];
-            std::uint32_t nonempty = 0;
-            for (std::size_t size = largest; size != 0; --size) {
-                const std::uint32_t at = size_cursor[size];
-                size_cursor[size] = nonempty;
-                nonempty += at;
-            }
-            for (std::size_t b = 0; b < Buckets; ++b) {
-                const std::uint32_t size = counts[b];
-                if (size != 0)
-                    bucket_order[size_cursor[size]++] = static_cast<std::uint32_t>(b);
-            }
-
-            // --- displace: place every bucket.
-            owner.fill(0);
-            free_slots = free_slot_bitmap<Slots>{};
-            std::size_t occupied = 0;
-
-            bool placed_all = true;
-            for (std::uint32_t oi = 0; oi < nonempty; ++oi) {
-                const std::uint32_t bucket = bucket_order[oi];
-                const std::uint32_t first = bucket_starts[bucket];
-                const std::uint32_t size = counts[bucket];
-
-                // A single-key bucket needs no multiplier: 0 collapses the f1
-                // term and one offset places it.
-                const std::uint32_t attempts = size == 1 ? 1 : max_multiplier_attempts;
-                const std::uint32_t start = offset_start_for(seed, bucket,
-                                                             static_cast<std::uint32_t>(Slots));
-                const std::size_t free_now = Slots - occupied;
-                bool placed_bucket = false;
-
-                for (std::uint32_t a = 0; a < attempts && !placed_bucket; ++a) {
-                    const std::uint32_t d1 =
-                        size == 1 ? 0
-                                  : multiplier_for<word_layout::multiplier_bits>(seed, bucket, a);
-                    // size_cursor is free from here on and holds the unreduced
-                    // member bases, because the offset is applied before the
-                    // reduction.
-                    for (std::uint32_t j = 0; j < size; ++j) {
-                        const std::uint64_t mixed = mixed_of_key[bucket_members[first + j]];
-                        const std::uint32_t f1 = static_cast<std::uint32_t>(mixed);
-                        const std::uint32_t f2 = static_cast<std::uint32_t>(mixed >> 32);
-                        size_cursor[j] = static_cast<std::uint32_t>(f1 * d1 + f2);
-                    }
-
-                    // Offsets are not scanned blindly: walking the free slots
-                    // and asking for the offset that puts member 0 on each of
-                    // them means the first member almost always lands on a free
-                    // slot, so the usable fraction is f^(k-1) instead of f^k.
-                    const std::uint32_t anchor = size_cursor[0];
-                    std::size_t cursor = start;
-                    for (std::size_t seen = 0; seen < free_now; ++seen) {
-                        if (++work > work_budget) {
-                            throw construction_error{
-                                "tessera: the compile-time search exceeded its work budget; "
-                                "raise Buckets or the constant-evaluation limits"};
-                        }
-                        const std::size_t slot0 = free_slots.next_free_from(cursor);
-                        if (slot0 == Slots) break;
-                        cursor = slot0 + 1 == Slots ? 0 : slot0 + 1;
-                        const std::uint32_t delta =
-                            offset_for(anchor, slot0, slot_step, word_layout::offset_shift);
-
-                        // Claim the slots tentatively in the free-slot bitmap,
-                        // so that two members of one bucket landing together
-                        // is caught as well, and roll back when the candidate
-                        // does not fit.  The bitmap is N / 64 words, which is
-                        // far cheaper to write during constant evaluation than
-                        // the N-element owner array.
-                        const std::size_t first_slot = reduce_to_range<Slots>(
-                            static_cast<std::uint32_t>(size_cursor[0] + delta));
-                        if (!free_slots.is_free(first_slot)) continue;
-                        bool fits = true;
-                        std::uint32_t written = 0;
-                        for (std::uint32_t j = 1; j < size; ++j) {
-                            const std::size_t slot = reduce_to_range<Slots>(
-                                static_cast<std::uint32_t>(size_cursor[j] + delta));
-                            if (slot == first_slot || !free_slots.is_free(slot)) {
-                                fits = false;
+                        for (u32 t = 0; t < i; ++t)
+                            if (slots[t] == slot) {
+                                distinct = false;
                                 break;
                             }
-                            free_slots.occupy(slot);
-                            ++written;
-                        }
-                        if (!fits) {
-                            for (std::uint32_t j = 1; j <= written; ++j) {
-                                free_slots.release(reduce_to_range<Slots>(
-                                    static_cast<std::uint32_t>(size_cursor[j] + delta)));
-                            }
-                            continue;
-                        }
+                        if (!distinct) break;
+                    }
+                    if (!distinct) continue;
 
-                        // A one-slot table has no offset field at all.
-                        offset[bucket] =
-                            Slots <= 1 ? 0 : delta >> word_layout::offset_shift;
-                        multiplier[bucket] = d1;
-                        for (std::uint32_t j = 0; j < size; ++j) {
-                            const std::size_t slot = reduce_to_range<Slots>(
-                                static_cast<std::uint32_t>(size_cursor[j] + delta));
-                            owner[slot] = bucket_members[first + j] + 1;
-                            // Member 0 was checked but not claimed above.
-                            free_slots.occupy(slot);
-                        }
-                        placed_bucket = true;
+                    const u32 seed_value =
+                        (r == 0 && j == 0) ? ring_len * phastr_layouts : j * phastr_layouts + r;
+                    seeds_out[b] = static_cast<u8>(seed_value);
+                    for (u32 i = 0; i < size; ++i) {
+                        const u32 slot = slots[i];
+                        used_plain[slot >> 6] |= u64{1} << (slot & 63);
+                        const u32 row = slot & (stride_count - 1);
+                        const u32 q = slot >> g.log2_stride;
+                        used_rows[static_cast<std::size_t>(row) * row_words + (q >> 6)] |=
+                            u64{1} << (q & 63);
+                    }
+                    placed = true;
+                }
+
+                if (!placed && !allow_bump) return false;
+            }
+            return true;
+        };
+
+        // ---- First level -------------------------------------------------
+        // With allow_bump = true an unplaceable bucket is skipped and the call
+        // always succeeds; its keys are collected as the bumped set below.
+        (void)build_level(static_cast<u32>(N), first_hash.data(), first_geometry, true,
+                          layout.first_seeds.data());
+
+        u32 hole_count = 0;
+        for (u32 p = 0; p < static_cast<u32>(N); ++p)
+            if (((used_plain[p >> 6] >> (p & 63)) & 1) == 0)
+                holes[hole_count++] = p;
+
+        u32 k = 0;
+        for (u32 i = 0; i < static_cast<u32>(N); ++i)
+            if (layout.first_seeds[phastr_bucket(first_hash[i], first_geometry.buckets)] == 0)
+                cur_keys[k++] = i;
+        if (k != hole_count)
+            throw construction_error{"tessera: PHastR lost track of the bumped keys"};
+
+        u32 level_index = 1;
+        u32 hole_cursor = 0;
+        u32 last_hole = 0;
+
+        auto fill_level_sigs = [&](u32 count, u64 salt) {
+            for (u32 j = 0; j < count; ++j) {
+                const u64 h = first_hash[cur_keys[j]];
+                sig[j] = phastr_level_signature(h, phastr_second_hash(h), salt);
+            }
+        };
+
+        // Record a solved level, append its seeds to the following-level store
+        // and write its slot remap into the holes left by the first level.
+        auto record_level = [&](const phastr_geometry& g, u64 salt) {
+            phastr_level_params& params = layout.levels[layout.level_count];
+            params.geometry = g;
+            params.offset = layout.remap_size;
+            params.first_seed = layout.extra_seed_used;
+            params.salt = salt;
+            layout.extra_seed_used += g.buckets;
+            ++layout.level_count;
+            for (u32 p = 0; p < g.slots(); ++p) {
+                if ((used_plain[p >> 6] >> (p & 63)) & 1) {
+                    if (hole_cursor >= hole_count)
+                        throw construction_error{"tessera: PHastR remap ran out of holes"};
+                    last_hole = holes[hole_cursor++];
+                }
+                layout.remap[layout.remap_size++] = last_hole;
+            }
+        };
+
+        while (k != 0) {
+            if (layout.level_count >= phastr_max_levels)
+                throw construction_error{"tessera: PHastR needs more levels than the table allows"};
+
+            if (k > phastr_last_level_threshold) {
+                const u64 salt = phastr_level_salt(level_index, 0);
+                fill_level_sigs(k, salt);
+                const phastr_geometry g = phastr_make_geometry(k, k, false);
+                if (layout.extra_seed_used + g.buckets > layout.extra_seed_capacity ||
+                    layout.remap_size + g.slots() > layout.remap_capacity ||
+                    layout.extra_seed_used + g.buckets < layout.extra_seed_used ||
+                    layout.remap_size + g.slots() < layout.remap_size)
+                    throw construction_error{
+                        "tessera: PHastR metadata capacity exceeded; raise the level capacities"};
+
+                u8* seeds_ptr = layout.extra_seeds.data() + layout.extra_seed_used;
+                (void)build_level(k, sig.data(), g, true, seeds_ptr);
+                record_level(g, salt);
+
+                u32 next_count = 0;
+                for (u32 j = 0; j < k; ++j)
+                    if (seeds_ptr[phastr_bucket(sig[j], g.buckets)] == 0)
+                        next_keys[next_count++] = cur_keys[j];
+                if (next_count == k)
+                    throw construction_error{
+                        "tessera: PHastR made no progress; the bucket size is too large for the slice"};
+                for (u32 i = 0; i < next_count; ++i) cur_keys[i] = next_keys[i];
+                k = next_count;
+                ++level_index;
+            } else {
+                bool built = false;
+                phastr_geometry g{};
+                u64 salt = 0;
+                for (u32 attempt = 0; attempt < phastr_last_level_attempts; ++attempt) {
+                    const u32 m = k + k / 4 + 16 + (attempt / 8) * (k / 8 + 8);
+                    g = phastr_make_geometry(k, m, true);
+                    // Check the remap capacity before building: the last level's
+                    // output range m is larger than k and grows with each retry,
+                    // while the occupancy bitmap is tightly sized from N.
+                    if (layout.extra_seed_used + g.buckets > layout.extra_seed_capacity ||
+                        layout.remap_size + g.slots() > layout.remap_capacity)
+                        throw construction_error{
+                            "tessera: PHastR metadata capacity exceeded; raise the level capacities"};
+                    salt = phastr_level_salt(level_index, attempt);
+                    fill_level_sigs(k, salt);
+                    u8* seeds_ptr = layout.extra_seeds.data() + layout.extra_seed_used;
+                    if (build_level(k, sig.data(), g, false, seeds_ptr)) {
+                        built = true;
                         break;
                     }
                 }
-
-                if (!placed_bucket) {
-                    placed_all = false;
-                    break;
-                }
-                occupied += size;
+                if (!built)
+                    throw construction_error{
+                        "tessera: PHastR could not build the last level within its attempt budget"};
+                record_level(g, salt);
+                k = 0;
+                ++level_index;
             }
-
-            if (!placed_all) continue;
-
-            // --- compress: pack each bucket's displacement pair.
-            for (std::size_t bucket = 0; bucket < Buckets; ++bucket) {
-                layout.bucket_words[bucket] =
-                    static_cast<typename layout_state<Slots, Buckets>::word_type>(
-                        counts[bucket] == 0
-                            ? 0
-                            : word_layout::pack(offset[bucket], multiplier[bucket]));
-            }
-            for (std::size_t slot = 0; slot < Slots; ++slot)
-                layout.ranked_sources[slot] = owner[slot] - 1;
-            layout.seed = seed;
-            return layout;
         }
 
-        throw construction_error{
-            "tessera: no perfect hash within the seed budget; raise Buckets "
-            "or the constant-evaluation limits"};
+        if (hole_cursor != hole_count)
+            throw construction_error{"tessera: PHastR left some holes unremapped"};
+
+        std::array<u8, N> seen{};
+        for (std::size_t i = 0; i < N; ++i) {
+            const u32 slot = phastr_slot_for_hash(layout, first_hash[i]);
+            if (slot >= N || seen[slot] != 0)
+                throw construction_error{"tessera: PHastR produced a non-perfect layout"};
+            seen[slot] = 1;
+            solution.slot_sources[slot] = static_cast<u32>(i);
+        }
+        return solution;
     }
 }
 

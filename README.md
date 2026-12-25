@@ -5,7 +5,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Tessera is a C++26, header-only **compile-time minimal perfect hash map**. Given a fixed key set, `tessera::make_map` builds the whole table during constant evaluation — bucketing, displacement search, packing — and stores only the answer: one displacement pair per bucket. At run time a lookup hashes the key once, multiplies by the table's seed, reads one bucket word, turns that pair into a slot and verifies the complete key.
+Tessera is a C++26, header-only **compile-time minimal perfect hash map**. Given a fixed key set, `tessera::make_map` builds the whole table during constant evaluation — PHastR rotated-layout bucketing, bit-parallel placement, bump remapping — and stores only the answer: an 8-bit seed per bucket and a little cross-level metadata. At run time a lookup hashes the key once, reads one seed, computes one slot and verifies the complete key.
 
 This README is organised for getting started and understanding the design; signatures by purpose are in [API quick reference](#api-quick-reference). Every example that shows its output is a complete, runnable program.
 
@@ -25,15 +25,15 @@ This README is organised for getting started and understanding the design; signa
 
 With a fixed key set, it is still common to carry a `std::unordered_map` into run time: nodes are allocated, hashes are computed, collisions are handled. Even a table built in `constexpr` can keep bucket arrays, control bytes and empty slots around at run time. A fixed key set needs none of that.
 
-Tessera moves “find the slot” entirely into compile time. It uses CHD (displacement-based perfect hashing) to solve a minimal perfect hash: N keys fill exactly N slots, and the slot index is the entry index.
+Tessera moves “find the slot” entirely into compile time. It uses PHastR (rotated-layout perfect hashing) to solve a minimal perfect hash: N keys fill exactly N slots, and the slot index is the entry index.
 
-- **A lookup is one deterministic calculation.** One hash, one seeded multiply, one bucket-word read, one reduction, and a final full-key comparison. There is no probe loop and no fallback.
-- **The table keeps only the answer.** Each bucket stores one packed displacement pair. The hash array, bucket table and free-slot bitmap used by the solver stay inside the compiler's constant evaluation.
-- **There is no per-bucket filter.** An absent key still computes a slot, reads one entry and is rejected by the full key comparison. Tessera does not trade a Bloom mask or an extra rank array for a shorter path.
+- **A lookup is one deterministic calculation.** One hash, one 8-bit seed read, one slot computation from its layout and rotation, and a final full-key comparison; the few bumped keys take one remap step per level. There is no probe loop.
+- **The table keeps only the answer.** Each bucket stores one 8-bit seed; following-level parameters and a small remap array are the only extra state. The hash array, bucket table and bitmaps used by the solver stay inside the compiler's constant evaluation.
+- **There is no per-bucket filter.** An absent key still computes a slot, reads one entry and is rejected by the full key comparison. Tessera does not trade a Bloom mask for a shorter path.
 - **Immutable and allocation-free.** The table is made of `std::array`s; there is no `operator[]`, insertion or erasure. Lookups do not allocate, and values cannot be modified in place.
 - **Replaceable policies.** `Hash` and `KeyEqual` are template parameters. String keys support transparent lookup; arithmetic keys accept only the exact key type.
 
-The cost is a fixed key set, with N, the bucket count and the policies baked into the type, plus a C++26 requirement. What you get in return is no probing, no empty slots and no allocation on the lookup path.
+The cost is a fixed key set, with N and the policies baked into the type, plus a C++26 requirement. What you get in return is no probing, no empty slots and no allocation on the lookup path.
 
 ## Quick start
 
@@ -109,7 +109,7 @@ int main() {
 | Item | Requirement |
 | ---- | ----------- |
 | Language standard | C++26; the tests rely on compile-time exception handling |
-| Compiler | GCC 16.2 verified; CI runs GCC 16 on Ubuntu 26.04. Clang and MSVC are not verified yet: their standard libraries currently do not support the required compile-time exception handling |
+| Compiler | GCC 16.2 verified; CI runs GCC 16 on Ubuntu 26.04. GCC is currently the only supported compiler; Clang and MSVC are not tracked yet |
 | Building the project | CMake 3.30+; xmake is an optional local path |
 | Third-party dependencies | None at run time; CMake fetches GoogleTest 1.17.0 for the tests |
 
@@ -131,7 +131,6 @@ All three examples are complete programs that use only the standard library. The
 
 using namespace std::literals;
 
-// The standard genetic code: 64 codons, three of them stop codons.
 // The standard genetic code: 64 codons, three of them stop codons.
 constexpr auto codons = std::to_array<std::pair<std::string_view, char>>({
     {"UUU", 'F'}, {"UUC", 'F'}, {"UUA", 'L'}, {"UUG", 'L'},
@@ -275,24 +274,24 @@ This section explains what the table stores, why lookup is short, and which limi
 
 ### Types and constraints
 
-`constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>` stores the entries and the solved layout by value in one object:
+`constexpr_map<Key, Value, N, Hash, KeyEqual>` stores the entries and the solved PHastR layout by value in one object:
 
 | Property | Constraint |
 | -------- | ---------- |
 | Entries | Exactly `N` distinct keys; duplicate keys and distinct keys sharing one 64-bit hash are rejected |
 | Key types | Integers, enums, `std::string`, `std::string_view`, or types handled by the chosen `Hash`/`KeyEqual`. The default falls back to `std::hash<T>` and can be customised by specialising `tessera::default_hash<T>` |
-| Storage | `N` entries, `Buckets` bucket words and one seed, all stored by value; a `string_view` key does not own the characters it refers to |
+| Storage | `N` entries, first-level seeds, following-level seeds, level parameters and a remap array, all stored by value; a `string_view` key does not own the characters it refers to |
 | Mutability | Read-only: no `operator[]`, insertion, erasure or in-place modification; `iterator` is `const_iterator` |
 | Creation | Only through `make_map` (`consteval`); there is no public converting constructor, while copy/move construction and assignment are implicit |
 | Iteration | Internal slot order; the exact order is unspecified and is not the input order |
-| Comparison | `operator==` compares the key/value mapping, not slot order; tables with different `Buckets` are different types |
+| Comparison | `operator==` compares the key/value mapping, not slot order |
 | Allocation | Lookup and run-time use do not allocate; the table itself is a value object |
 
 ### Policies and query safety
 
 `Hash` and `KeyEqual` are template parameters after `N`; both only need to be default-constructible. Instances are not stored in the map: each call uses `Hash{}` and `KeyEqual{}`.
 
-- `Hash{}` must be invocable with `const Query&` and return something convertible to `std::uint64_t`. If its result is already well mixed, define `static constexpr bool is_avalanching = true;` to skip the extra MUM normalizer; otherwise one normalizer step is applied. The built-in integer, enum and string hashers set the flag.
+- `Hash{}` must be invocable with `const Query&` and return something convertible to `std::uint64_t`. If its result is already well mixed (at least 64 bits), define `static constexpr bool is_avalanching = true;` so the table uses it directly as the signature; otherwise one SplitMix64 finalizer step is applied. The built-in string hashers set the flag; integer and enum hashers return the identity value and are finalized by the table.
 - `KeyEqual{}` must be invocable with `(const Key&, const Query&)` and return something convertible to `bool`.
 - `safe_query<Key, Query, Hash, KeyEqual>` is a public concept. For arithmetic and enum keys, `Query` must be exactly the key type: `safe_query<int, long long>` and `safe_query<int, double>` are both `false`. Cast explicitly when a conversion is intended.
 - For non-arithmetic, non-enum keys, `Query` may be another type when both policies accept it. A `std::string` or `std::string_view` key therefore accepts any query convertible to `std::string_view`: string literals, `const char*`, `std::string` and `std::string_view` interoperate.
@@ -302,56 +301,38 @@ This section explains what the table stores, why lookup is short, and which limi
 
 ### The lookup path
 
-1. **Hash the key.** `Hash` produces 64 bits. The default integer, enum and string hashers are marked `is_avalanching`, so the table skips the extra MUM normalisation for them.
-2. **One seeded multiply.** `mixed = hash * seed`, where `seed` is an odd 64-bit multiplier chosen at compile time. The high 32 bits select the bucket and act as the additive component `f2`; the low 32 bits are the multiplicative component `f1`.
-3. **One bucket word.** It stores the bucket's displacement pair: an offset and a multiplier.
-4. **One slot.** `slot = reduce(f1 * multiplier + f2 + (offset << shift))`, where `reduce` maps a 32-bit value to `[0, N)`. Putting the offset inside the reduction is deliberate: 32-bit wrap-around performs the modulus, so there is no conditional subtraction.
+This implementation uses [PHastR](https://arxiv.org/abs/2610.17833) (Vigna, 2026) bucket placement: 8-bit seeds, four layouts, slices of at most 1024 slots, and an expected bucket size of 4.25. Tables with fewer than 512 keys use a slightly denser bucket factor (about 3.2 keys per bucket) to cut the seed-zero bump rate.
+
+1. **Signature.** `Hash` produces 64 bits. A hash marked `is_avalanching` is used directly; every other result passes through one SplitMix64 finalizer. The result is the PHastR 64-bit signature `h`.
+2. **First level.** Take the 128-bit product `h * B`: its high half is the bucket and its low half is `lo`. Read `first_seeds[bucket]`.
+3. **Non-zero seed.** The low two bits of the seed choose one of four layouts (the corresponding 16-bit field of `lo`), and the remaining bits are the rotation: `slice = hi(h * num_slices)` and `slot = slice + ((lo >> (16 * (seed & 3))) + (seed << scale)) & (L - 1)`.
+4. **Seed zero.** The bucket was bumped. Use the second hash derived from `h` and a per-level salt to obtain the level signature, repeat the lookup for each following level, and when its seed is non-zero map the level position `pos` through `slot = remap[offset + pos]` back to a hole of the first level.
 5. **Verify.** Read `entries_[slot]` and compare the complete key.
 
 With no per-bucket filter, an absent key still computes a slot, reads one entry and is rejected by the full key comparison.
 
 ### Compile-time construction
 
-`make_map` runs a CHD solver during constant evaluation and writes only the result into the table. Its own transient state — hash arrays, bucket tables, the free-slot bitmap — uses fixed-size `std::array`s: the solver itself performs no heap allocation.
+`make_map` runs the PHastR solver during constant evaluation. Hash arrays, bucket tables, the used-slot bitmap and the remap are fixed-size `std::array` objects; the solver performs no heap allocation.
 
-- **Hash.** Each key is hashed once through `Hash`; every seed attempt reuses that result. A seed (an odd 64-bit multiplier) splits each key into a bucket choice and two slot components.
-- **Bucket assignment.** The high 32 bits choose the bucket. Buckets are processed from largest to smallest, ties by bucket index. The solver rejects any seed that forces two keys in a bucket to share a slot component.
-- **Displacement placement.** A single-key bucket needs no search: multiplier 0 removes the `f1` term, so one offset places it. A multi-key bucket tries up to 16 multipliers. For each one, it derives an offset intended to put member 0 on the next free slot and then checks the rest of the bucket. Every key in the bucket must land in a distinct empty slot.
-- **Packing.** The displacement pair is packed into one bucket word using the narrowest width for the two fields; the word's element type is the smallest unsigned integer type that can hold it. Entries are permuted into slot order, so the slot index is the entry index.
-- **Retry and diagnosis.** A seed that cannot place all buckets is discarded and the next deterministic seed is tried, up to 256. If a seed fails because two keys have the same split, the solver checks whether they are equal keys or merely share one 64-bit hash, and throws the corresponding `construction_error`. The placement search has a separate work budget of `256 * N` candidate checks; when it runs out, the error suggests a higher `Buckets` or constant-evaluation limit.
+- **Bucketing.** The first level has `B = round(N / 4.25) | 1` buckets for `N >= 512` and `B = round(N / 3.2) | 1` for smaller tables (the count must be odd so that the bits of `lo` are uniform), with `bucket = hi(h * B)`. `slice = hi(h * num_slices)` with `num_slices = m + 1 - L` and `L = min(next_pow2(floor(m / 2) + 1), 1024)`. A key's slot can only lie in its slice of length `L`.
+- **Bit-parallel placement.** Used slots are stored by stride rows. For one layout, the occupied-slot bit of each of a key's 64 rotations is cyclically shifted and ORed across the keys; the complement is the set of feasible seeds. Among them, the solver picks the seed minimising the sum of logarithms of the slot distances from the bucket origin. A self-collision (two keys collide for every rotation of one layout) makes it try the next candidate. All rotations of a layout are evaluated by one bit operation instead of a seed-by-seed search.
+- **Bumping and remapping.** An unplaceable bucket gets seed zero and its keys enter the next level, which is solved over fewer keys. The holes left by the first level are written to the remap in order; every slot of a following level maps back to one of these holes through `remap[offset + pos]`.
+- **Last level.** Once at most 4096 keys remain, the last level uses smaller buckets (expected size 3), an output range slightly larger than the key count, a new salt on each retry, and no bumping, so every key is placed.
+- **Ordering and permutation.** Buckets are placed by the priority `size weight − 1024 × bucket index`. This implementation replaces the reference's 256-bucket window by one global sort (measured bump rates are about the same); entries are finally permuted into slot order so the slot index is the entry index.
+- **Diagnosis.** Before solving, an open-addressed table checks whether any 64-bit signature repeats. Equal keys throw `keys must be unique`; distinct keys sharing one hash throw `same 64-bit hash`.
 
-### Bucket count and metadata
+### Metadata
 
-`Buckets` is the number of displacement pairs stored, so `N / Buckets` is the average number of keys per bucket. The default is the power of two nearest `N / 3`. A power-of-two bucket count makes bucket selection a shift; any other count costs a fast-range multiply. Fewer buckets mean smaller metadata and a harder compile-time search; more buckets mean larger metadata and an easier search. `Buckets` may exceed `N`; a non-empty map needs at least one bucket. If the search exhausts its work budget, `make_map` throws `construction_error` suggesting a higher `Buckets` or compiler limit.
+`metadata_bytes` is `sizeof(detail::phastr_layout_state<N>)`: it includes the first level's `B` 8-bit seeds, fixed capacity for following-level seeds, slots for level parameters, and fixed capacity for the remap. The capacity reserves a margin for N, so the reported size is what the object actually stores and is slightly larger than the live data. `metadata_bits_per_key()` returns `metadata_bytes * 8 / N`, or 0 for an empty map.
 
-```cpp
-#include <tessera/tessera.hpp>
-#include <array>
-#include <print>
-#include <string_view>
-
-using namespace std::literals;
-
-constexpr auto a = tessera::make_map(std::array{
-    std::pair{"GET"sv, 1}, std::pair{"POST"sv, 2}});
-constexpr auto b = tessera::make_map(std::array{
-    std::pair{"POST"sv, 2}, std::pair{"GET"sv, 1}});
-static_assert(a == b);
-
-int main() {
-    std::println("{}", a == b ? "same mapping" : "different mapping");
-}
-// Output:
-// same mapping
-```
-
-The bucket word uses the smallest of `uint8_t`, `uint16_t`, `uint32_t` and `uint64_t` that can hold the bucket's offset (`bit_width(N - 1)` bits) and an 8-bit multiplier. `metadata_bytes = Buckets * sizeof(bucket word) + 8`, where the extra eight bytes are the seed; `metadata_bits_per_key()` returns metadata bits per key, or 0 for an empty map.
+Measured: N=100,000 gives `metadata_bytes = 31,696`, i.e. **2.54 bits/key**. Construction requires `-fconstexpr-ops-limit` to be raised to 1e9 (500M is not enough); 100k takes about 108 s, and 150k still exceeds 1e9.
 
 ### Self-check and layout fingerprint
 
 `verify()` is `consteval` and can only run at compile time: it looks up every stored key again and requires each one to land in its own slot. Use `static_assert(table.verify())` as an extra check on a solved layout.
 
-`digest()` is a 64-bit fingerprint mixing the seed, the bucket words and the table hash of every key in slot order. It can pin a layout produced by this implementation in a `static_assert`; it does not cover mapped values and is not a stable serialization format across compilers or versions.
+`digest()` is a 64-bit fingerprint mixing the first-level seeds, following-level parameters, the remap, and the table hash of every key in slot order. It can pin a layout produced by this implementation in a `static_assert`; it does not cover mapped values and is not a stable serialization format across compilers or versions.
 
 ### Differences from other static maps
 
@@ -359,8 +340,8 @@ Tessera belongs to the static perfect-hashing family, next to [PTHash](https://a
 
 | | **Tessera** | [Frozen](https://github.com/serge-sans-paille/frozen) | [static_maps](https://arxiv.org/abs/2602.22506) |
 |---|---|---|---|
-| Hash scheme | CHD bucket displacement pairs | CHD-style parallel perfect hashing | Fredman primary + secondary tables |
-| Persistent state | `std::array` entries, bucket words and a seed | Fixed arrays | `RaggedArray` |
+| Hash scheme | PHastR: 8-bit seed per bucket, four layouts × rotation, bump to following levels | CHD-style parallel perfect hashing | Fredman primary + secondary tables |
+| Persistent state | `std::array` entries, first-level seeds, level parameters and a remap array | Fixed arrays | `RaggedArray` |
 | Construction | `consteval make_map(std::array)`, C++26 | `constexpr` constructors and `make_unordered_map`, C++14 | Factory and constructors, C++23 |
 | Policies | `Hash` and `KeyEqual` templates | hasher (`elsa`) and equality templates | Configurable size/space/salt; covers only part of the `std::unordered_map` parameter set |
 | Query keys | Key, or a transparent Query via `safe_query` | Templated key types + comparator | `std::unordered_map`-like |
@@ -372,33 +353,29 @@ Unlike Frozen, Tessera does not offer mutable mapped values; unlike `static_maps
 
 ## API quick reference
 
-Grouped by purpose; only key signatures are listed. Template parameters are ordered `Key, Value, N, Hash, KeyEqual, Buckets`; `Buckets` defaults from `N`.
+Grouped by purpose; only key signatures are listed. Template parameters are ordered `Key, Value, N, Hash, KeyEqual`; the last two default.
 
 ### Type and factory
 
 ```cpp
 template <class Key, class Value, std::size_t N,
           class Hash = default_hash<Key>,
-          class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class KeyEqual = std::equal_to<>>
 class tessera::constexpr_map;
 
 template <class Key, class Value, std::size_t N,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
 consteval auto make_map(std::array<std::pair<Key, Value>, N> items)
-    -> constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>;
+    -> constexpr_map<Key, Value, N, Hash, KeyEqual>;
 
 template <class Key, class Value, std::size_t N,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = detail::default_bucket_count(N)>
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
 consteval auto make_map(const std::pair<Key, Value> (&items)[N])
-    -> constexpr_map<Key, Value, N, Hash, KeyEqual, Buckets>;
+    -> constexpr_map<Key, Value, N, Hash, KeyEqual>;
 
 template <class Key, class Value,
-          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>,
-          std::size_t Buckets = 0>
-consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual, Buckets>;
+          class Hash = default_hash<Key>, class KeyEqual = std::equal_to<>>
+consteval auto make_map() -> constexpr_map<Key, Value, 0, Hash, KeyEqual>;
 ```
 
 There is no public converting constructor: create tables through `make_map` only. Copy/move construction and assignment are implicit, and an empty map is `make_map<Key, Value>()`.
@@ -406,13 +383,12 @@ There is no public converting constructor: create tables through `make_map` only
 | Call | Meaning |
 | ---- | ------- |
 | `tessera::make_map(items)` | `items` is `std::array<std::pair<Key, Value>, N>`; all template parameters are deduced |
-| `tessera::make_map<Key, Value>(items)` | `N` is deduced; `Hash`, `KeyEqual` and `Buckets` use their defaults |
-| `tessera::make_map<Key, Value, N, Hash, KeyEqual>(items)` | All policies are explicit; the bucket count uses its default |
-| `tessera::make_map<Key, Value, N, Hash, KeyEqual, Buckets>(items)` | Explicit bucket count |
+| `tessera::make_map<Key, Value>(items)` | `N` is deduced; `Hash` and `KeyEqual` use their defaults |
+| `tessera::make_map<Key, Value, N, Hash, KeyEqual>(items)` | All policies are explicit |
 | `tessera::make_map(c_array)` | A C array of `std::pair<Key, Value>`; `N` is deduced |
 | `tessera::make_map<Key, Value>()` | An empty map, `N == 0` |
 
-The array is passed by value: an lvalue is copied and an rvalue is moved. `make_map` is `consteval`, so an array created at run time cannot be passed. If you specify `Buckets` explicitly, also spell out the preceding `Hash` and `KeyEqual`.
+The array is passed by value: an lvalue is copied and an rvalue is moved. `make_map` is `consteval`, so an array created at run time cannot be passed. If you specify policies explicitly, spell out the preceding template parameters as well.
 
 ### Member types
 
@@ -427,7 +403,6 @@ The array is passed by value: an lvalue is copied and an rvalue is moved. `make_
 | `iterator` | Same as `const_iterator` |
 | `const_iterator` | Const iterator of the underlying `std::array<value_type, N>` |
 | `const_reference` | `const value_type&` |
-| `bucket_count` | `static constexpr` member, equal to `Buckets` |
 
 ### Capacity and iteration
 
@@ -445,14 +420,13 @@ Iteration follows unspecified internal slot order, not insertion order.
 ### Compile-time introspection
 
 ```cpp
-static constexpr size_type bucket_count;                 // == Buckets
-static constexpr size_type metadata_bytes;               // bucket words + seed
+static constexpr size_type metadata_bytes;               // metadata bytes stored in the object
 static constexpr double metadata_bits_per_key() noexcept;
 constexpr std::uint64_t digest() const noexcept;         // fingerprint of the solved layout
 consteval bool verify() const;                           // every key found, each at its own slot
 ```
 
-`verify()` is `consteval` and can run only at compile time: `static_assert(table.verify())` re-checks the solved layout. `digest()` mixes the seed, the bucket words and the table hash of every key in slot order; it can pin a layout in a `static_assert`, but it is a layout fingerprint and does not cover mapped values.
+`verify()` is `consteval` and can run only at compile time: `static_assert(table.verify())` re-checks the solved layout. `digest()` mixes the first-level seeds, following-level parameters, the remap, and the table hash of every key in slot order; it can pin a layout in a `static_assert`, but it is a layout fingerprint and does not cover mapped values.
 
 ### Hashing and query constraints
 
@@ -466,7 +440,7 @@ template <class Key, class Query,
 concept safe_query = /* ... */;
 ```
 
-`default_hash<T>` gives the identity hash for integers and enums, uses its own 64-bit string hash for `std::string` and `std::string_view`, and falls back to `std::hash<T>` otherwise. It can be specialised. If a custom `Hash` returns an already well-mixed value, define `static constexpr bool is_avalanching = true;` to skip the extra MUM normalisation.
+`default_hash<T>` gives the identity hash for integers and enums (the table finalizes them), uses its own already-mixed 64-bit string hash for `std::string` and `std::string_view`, and falls back to `std::hash<T>` otherwise. It can be specialised. If a custom `Hash` returns an already well-mixed 64-bit value, define `static constexpr bool is_avalanching = true;` so the table uses it directly without the SplitMix64 finalizer.
 
 `safe_query` accepts the exact `Key`; for non-arithmetic, non-enum keys it also accepts any `Query` handled by both `Hash` and `KeyEqual`. A `std::string` or `std::string_view` key can therefore be queried by any type convertible to `std::string_view`. Arithmetic and enum keys accept only the exact type: `find(1LL)` on an `int` key does not compile. See [Policies and query safety](#policies-and-query-safety) for the details.
 
@@ -527,13 +501,13 @@ int main() {
 // out_of_range: tessera::constexpr_map::at: key not found
 ```
 
-`operator==` compares the mapping through `KeyEqual`, without requiring the same slot order; `Value` must support `==`. Only tables with identical template arguments can be compared, so a different `Buckets` makes a different type.
+`operator==` compares the mapping through `KeyEqual`, without requiring the same slot order; `Value` must support `==`. Only tables with identical template arguments can be compared.
 
 ### Exceptions
 
 | Type | Base | Thrown when |
 | ---- | ---- | ----------- |
-| `tessera::construction_error` | `std::logic_error` | `make_map` fails: duplicate keys, equal 64-bit hashes, or the search budget is exhausted |
+| `tessera::construction_error` | `std::logic_error` | `make_map` fails: duplicate keys, equal 64-bit hashes, or the metadata capacity is exceeded |
 | `tessera::out_of_range` | `std::out_of_range` | `at()` is called for a missing key |
 
 ```cpp
@@ -547,32 +521,31 @@ using namespace std::literals;
 constexpr auto items = std::to_array<std::pair<std::string_view, int>>({
     {"OK", 200}, {"CREATED", 201}, {"NOT FOUND", 404}});
 
-// Two buckets for three keys (Hash and KeyEqual are named to reach Buckets).
+// Hash and KeyEqual can be replaced after N; the PHastR layout is solved automatically.
 constexpr auto compact = tessera::make_map<std::string_view, int, 3,
-    tessera::default_hash<std::string_view>, std::equal_to<>, 2>(items);
-static_assert(decltype(compact)::bucket_count == 2);
+    tessera::default_hash<std::string_view>, std::equal_to<>>(items);
 static_assert(compact.verify());
 
 int main() {
-    std::println("{} buckets, {} metadata bytes, {:.2f} bits/key",
-                 decltype(compact)::bucket_count,
+    std::println("{} keys, {} metadata bytes, {:.2f} bits/key",
+                 compact.size(),
                  decltype(compact)::metadata_bytes,
                  decltype(compact)::metadata_bits_per_key());
 }
 // Output:
-// 2 buckets, 12 metadata bytes, 32.00 bits/key
+// 3 keys, 616 metadata bytes, 1642.67 bits/key
 ```
 
 In C++26 both exception types can be thrown and caught during constant evaluation; an uncaught throw makes compilation fail.
 
 ## Common pitfalls
 
-1. **C++26 is required.** The tests rely on compile-time exception handling; GCC 16.2 is verified and CI uses GCC 16 on Ubuntu 26.04. Clang and MSVC are not verified yet. Examples that print need `stdc++exp` with GCC.
+1. **C++26 is required.** The tests rely on compile-time exception handling; GCC 16.2 is verified and CI uses GCC 16 on Ubuntu 26.04. GCC is currently the only supported compiler; Clang and MSVC are not tracked yet. Examples that print need `stdc++exp` with GCC.
 2. **`make_map` works only in constant expressions.** An array created at run time cannot be passed; a braced list cannot deduce `N`, so build an `std::array` first (for example with `std::to_array`). Long `std::string` values that need heap allocation and `std::unique_ptr` values cannot persist in C++26 constant expressions; a `std::string_view` key only refers to external characters, which must outlive the map.
 3. **The table is immutable and has no `operator[]`.** You cannot insert, erase or modify a value; `iterator` is `const_iterator` and dereferences to a const reference. For a missing key `find` returns `end()`; use `at()` when you want exception semantics.
 4. **Arithmetic and enum keys reject converted queries.** `find(1LL)` or `find(1.0)` on an `int` key fails to compile; cast with `static_cast<Key>(...)` first. String keys accept any query convertible to `std::string_view`.
-5. **Duplicate keys and 64-bit hash collisions fail construction.** `make_map` throws `tessera::construction_error` and, where possible, distinguishes a duplicate key from “two different keys with the same 64-bit hash”. A poor custom `Hash` can show up as an exhausted search budget rather than a silently dropped entry.
-6. **A too-small `Buckets` makes the compile-time search fail.** The error suggests raising `Buckets` or the constant-evaluation limit; you can also raise the compiler budget (GCC `-fconstexpr-ops-limit`, Clang `-fconstexpr-steps`, MSVC `/constexpr:steps`). `Buckets` is part of the type: tables with different bucket counts cannot be assigned to each other or compared.
+5. **Duplicate keys and 64-bit hash collisions fail construction.** Before solving, `make_map` checks the 64-bit signatures: equal keys throw a duplicate-key error and distinct keys sharing a signature throw “same 64-bit hash”. A custom `Hash` is subject to the same rule.
+6. **Constant-evaluation budget.** N=100,000 requires GCC's `-fconstexpr-ops-limit` to be raised to 1e9 (the default is 2^25; 500M is not enough, and 150,000 still exceeds 1e9). This implementation reserves following-level and remap capacity from N; exceeding it throws `construction_error`.
 7. **A missing key still gets a full comparison.** There is no Bloom mask or additional filter: an absent query computes its slot, reads one entry and compares the complete key. Do not treat this as a structure that rejects without a comparison.
 8. **Iteration order is not insertion order.** Collect and sort keys yourself if order matters. `digest()` is a layout fingerprint, not a substitute for `operator==` when comparing mappings.
 9. **There is no CMake package configuration.** Follow [Installation](#installation) and copy the headers, use `add_subdirectory` / `FetchContent`, or use xmake.
@@ -599,19 +572,22 @@ ctest --test-dir build/ci --output-on-failure
 ./build/ci/tessera_demo
 ```
 
-`TESSERA_BUILD_TESTS` and `TESSERA_BUILD_DEMO` default to `ON`. CMake passes `-fconstexpr-ops-limit=1000000000` to the test target on GCC; other compilers use their respective option.
+`TESSERA_BUILD_TESTS` and `TESSERA_BUILD_DEMO` default to `ON`. CMake passes `-fconstexpr-ops-limit=1000000000` to the test target.
 
-`tests/tessera_tests.cpp` pins the compile-time contract with `static_assert` and uses GoogleTest to cover run-time lookup and errors, full key comparison on misses, random layouts and lookups, long strings and move-only values, byte-for-byte coverage of string hashing and equality, and finding every key exactly once across bucket counts.
+`tests/tessera_tests.cpp` pins the compile-time contract with `static_assert` and uses GoogleTest to cover the public API and its boundaries: empty/singleton maps, exceptions and conditional `noexcept`, policy fallbacks and throwing policies, embedded NUL and high-bit string keys, a table spanning key lengths 0..320, the 511/512 bucket-geometry boundary, exhaustion/deletion checks for non-assignable values, and exhaustive bucket-formula and level-geometry invariants.
+
+`tests/hash_verification_test.cpp` verifies the hash algorithm itself: pinned boundary vectors (compile-time and run-time), differential comparison against an independent short/medium model (0..288 bytes) and the standard XXH64 reference (over 288 bytes), collision checks over complete small domains (all 0/1/2-byte keys, four-byte alphabet up to length 5), all-zero/high-bit cross-length separation, every-bit avalanche, exhaustive `keys_equal` equivalence against `std::string_view` on a complete small alphabet domain, and compile-time invariants on the secret table.
 
 ## Project layout
 
 ```text
 include/tessera/tessera.hpp    public entry point: constexpr_map, make_map and default hashing
 include/tessera/exceptions.hpp construction_error and out_of_range
-include/tessera/detail/        table builder, layout, hashing, policies and configuration
+include/tessera/detail/        PHastR solver, hashing, policies and configuration
 src/main.cpp                   std::print demo: elements, codons and tickers
 src/datasets.hpp               datasets used by the demo
-tests/tessera_tests.cpp        GoogleTest suite and compile-time assertions
+tests/tessera_tests.cpp        GoogleTest API/boundary contracts and compile-time assertions
+tests/hash_verification_test.cpp  Hash reference-model, exhaustive and invariant verification
 CMakeLists.txt                 CMake build, tests and demo
 xmake.lua                      optional local xmake build
 ```

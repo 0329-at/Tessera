@@ -2,8 +2,8 @@
 --   xmake build tessera_tests && xmake run tessera_tests
 add_rules("mode.debug", "mode.release")
 
--- Let xmake detect the host toolchain. The CMake build is the cross-platform
--- contract; this file is the optional quick, local iteration path.
+-- Tessera currently targets GCC only; the CMake build is the primary path and
+-- this file is the optional quick, local iteration path.
 
 -- Keep compile_commands.json up to date for clangd/clice.
 add_rules("plugin.compile_commands.autoupdate")
@@ -17,16 +17,15 @@ target("tessera_demo")
     set_kind("binary")
     add_files("src/main.cpp")
     add_includedirs("include", {public = true})
-    -- libstdc++'s <print> symbols live in a separate library.  The CMake build,
-    -- which is the cross-platform contract, links it only for GCC and for clang
-    -- in GNU mode; here it is linked on the platforms that ship libstdc++.
+    -- libstdc++'s <print> symbols live in a separate library on the GCC
+    -- platforms that ship it.
     if is_plat("linux") or is_plat("mingw") or is_plat("msys") then
         add_syslinks("stdc++exp")
     end
 
 target("tessera_tests")
     set_kind("binary")
-    add_files("tests/tessera_tests.cpp")
+    add_files("tests/tessera_tests.cpp", "tests/hash_verification_test.cpp")
     add_includedirs("include")
     add_packages("gtest")
     -- The randomized N=4096 table exceeds GCC's default constant-evaluation

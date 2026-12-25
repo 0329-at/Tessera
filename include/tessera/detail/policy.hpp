@@ -10,23 +10,23 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <utility>
 
 namespace tessera {
 
-// Default hash protocol.  Strings use the small-string-aware 64-bit hash above;
-// integral values are identity and are mixed once by the table; other keys
-// fall back to std::hash.  A custom Hash template argument must be default
-// constructible and constexpr-invocable with a Key.  It may define
+// Default hash protocol.  Strings use the small-string-aware 64-bit hash above,
+// which is already well mixed; integral and enum values are identity and are
+// normalized by the table; other keys fall back to std::hash.  A custom Hash
+// template argument must be default constructible and constexpr-invocable with
+// a Key.  It may define
 //   static constexpr bool is_avalanching = true;
-// when its result is already well mixed; the table then skips its extra MUM
-// normalizer.  Without the flag one MUM step is applied to the result.
-// Specialize tessera::default_hash to customize hashing for one key type.
+// when its result is already well mixed (at least 64 bits); the table then
+// uses it as the signature directly.  Without the flag the table runs the
+// result through SplitMix64's finalizer.  Specialize tessera::default_hash to
+// customize hashing for one key type.
 template <class T>
 struct default_hash {
     static constexpr bool is_avalanching = false;
@@ -43,10 +43,9 @@ struct default_hash {
 template <class T>
     requires std::integral<T>
 struct default_hash<T> {
-    // The table's seeded 64-bit multiplier mixes the raw integral value and
-    // feeds the bucket lane and both slot components; another full-width finalizer in
-    // table_hash would be a second multiply on every integer lookup.
-    static constexpr bool is_avalanching = true;
+    // Integer hashing returns the raw value; the table's finalizer supplies
+    // the full-width mixing step.
+    static constexpr bool is_avalanching = false;
     constexpr std::uint64_t operator()(T value) const noexcept {
         static_assert(sizeof(T) <= sizeof(std::uint64_t));
         return static_cast<std::uint64_t>(value);
@@ -56,13 +55,14 @@ struct default_hash<T> {
 template <class E>
     requires std::is_enum_v<E>
 struct default_hash<E> {
-    static constexpr bool is_avalanching = true;
+    static constexpr bool is_avalanching = false;
     constexpr std::uint64_t operator()(E value) const noexcept {
         return default_hash<std::underlying_type_t<E>>{}(static_cast<std::underlying_type_t<E>>(value));
     }
 };
 
-// Marked as already avalanching: the table skips its normalizer for these.
+// Marked as already avalanching: hash_bytes is well mixed and becomes the
+// table signature directly.
 template <>
 struct default_hash<std::string_view> {
     static constexpr bool is_avalanching = true;
@@ -128,15 +128,22 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool keys_equal(const Key& key, const Quer
         const std::size_t size = lhs.size();
         if (size != rhs.size()) return false;
         if (size > 16) {
-            // std::memcmp is not guaranteed constexpr on every standard library.
-            // Keep the fast C call at runtime, but never evaluate it while
-            // building or querying a constexpr map.
-            if (std::is_constant_evaluated()) {
-                for (std::size_t i = 0; i < size; ++i)
-                    if (lhs[i] != rhs[i]) return false;
-                return true;
-            }
-            return std::memcmp(lhs.data(), rhs.data(), size) == 0;
+            // Inline 64-bit block comparison: a std::memcmp call costs more
+            // than these loads for ordinary keys, and this stays constexpr
+            // without a constant-evaluation fallback.  The first and last
+            // sixteen bytes cover every byte up to 32; for longer keys the
+            // interior is walked in eight-byte blocks.
+            if (load_le64(lhs, 0) != load_le64(rhs, 0) ||
+                load_le64(lhs, 8) != load_le64(rhs, 8))
+                return false;
+            if (load_le64(lhs, size - 16) != load_le64(rhs, size - 16) ||
+                load_le64(lhs, size - 8) != load_le64(rhs, size - 8))
+                return false;
+            if (size <= 32) return true;
+            std::size_t offset = 16;
+            for (; offset + 8 <= size - 16; offset += 8)
+                if (load_le64(lhs, offset) != load_le64(rhs, offset)) return false;
+            return load_le64(lhs, size - 24) == load_le64(rhs, size - 24);
         }
         if (size >= 8) {
             if (load_le64(lhs, 0) != load_le64(rhs, 0)) return false;
@@ -154,9 +161,10 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool keys_equal(const Key& key, const Quer
     }
 }
 
-// A custom hasher opts out of the extra MUM normalizer by exposing either
+// A custom hasher opts out of the table finalizer by exposing either
 //   static constexpr bool is_avalanching = true;
-// or a nested is_avalanching type tag.  Absence means one normalizer step.
+// or a nested is_avalanching type tag.  Absence means one SplitMix64
+// finalizer step.
 template <class Hash>
 inline constexpr bool hash_is_avalanching_v = []() constexpr {
     if constexpr (requires { typename Hash::is_avalanching; }) {
@@ -169,21 +177,22 @@ inline constexpr bool hash_is_avalanching_v = []() constexpr {
 }();
 
 // Hash a Key or a compatible query through the table's Hash policy.  Hashes
-// marked avalanching skip the normalizer; other hashers get one MUM step.
+// marked avalanching (with a 64-bit result for the Key) become the signature
+// directly; every other result gets one SplitMix64 finalizer step.
 template <class Hash, class Key, class Query>
 constexpr std::uint64_t table_hash(const Query& query)
     noexcept(std::is_nothrow_invocable_v<Hash, const Query&>) {
     const std::uint64_t raw = static_cast<std::uint64_t>(std::invoke(Hash{}, query));
     using raw_type = std::invoke_result_t<Hash, const Query&>;
     using key_raw_type = std::invoke_result_t<Hash, const Key&>;
-    constexpr bool skip_normalizer =
+    constexpr bool already_mixed =
         hash_is_avalanching_v<Hash> && sizeof(key_raw_type) >= 8;
-    static_assert(!skip_normalizer || sizeof(raw_type) >= 8,
+    static_assert(!already_mixed || sizeof(raw_type) >= 8,
                   "an is_avalanching hasher must return at least 64 bits for every accepted query");
-    if constexpr (skip_normalizer) {
+    if constexpr (already_mixed) {
         return raw;
     } else {
-        return mum_mix(raw);
+        return mix64(raw);
     }
 }
 
