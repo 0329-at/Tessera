@@ -1,4 +1,4 @@
-#include <tessera/tessera.hpp>
+#include <tessera/legacy.hpp>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -94,7 +94,7 @@ inline constexpr auto http_items = std::to_array<std::pair<std::string_view, int
     {"METHOD NOT ALLOWED", 405}, {"CONFLICT", 409}, {"IM A TEAPOT", 418},
     {"UNPROCESSABLE CONTENT", 422}, {"TOO MANY REQUESTS", 429}, {"INTERNAL ERROR", 500},
 });
-inline constexpr auto http = tessera::make_map(http_items);
+inline constexpr auto http = tessera::make_phastr_map(http_items);
 static_assert(http.size() == 10 && !http.empty());
 static_assert(http.contains("OK"sv) && http.contains("OK") && http.contains("OK"sv.data()));
 static_assert(http.find("OK"sv)->second == 200);
@@ -117,7 +117,7 @@ concept accepts_lookup = requires(const Map& map, const Query& query) { map.find
 template <class Map>
 concept supports_subscript = requires(const Map& map) { map[0]; };
 template <class Query>
-concept accepts_direct_pair_entries = requires(std::pair<Query, int> item) { tessera::make_map(item); };
+concept accepts_direct_pair_entries = requires(std::pair<Query, int> item) { tessera::make_phastr_map(item); };
 static_assert(accepts_lookup<decltype(http), const char*>);
 static_assert(accepts_lookup<decltype(http), std::string>);
 static_assert(accepts_lookup<decltype(http), std::string_view>);
@@ -127,9 +127,9 @@ static_assert(!accepts_direct_pair_entries<int>);
 
 inline constexpr std::array<std::pair<std::string, int>, 3> own_items{{
     {"one", 1}, {"two", 2}, {"three", 3}}};
-inline constexpr auto own = tessera::make_map(own_items);
+inline constexpr auto own = tessera::make_phastr_map(own_items);
 consteval bool owning_keys_work_at_compile_time() {
-    const auto local = tessera::make_map(std::array<std::pair<std::string, int>, 3>{{
+    const auto local = tessera::make_phastr_map(std::array<std::pair<std::string, int>, 3>{{
         {"one", 1}, {"two", 2}, {"three", 3}}});
     return local.at("two") == 2 && local.contains("three") &&
            local.find(std::string_view{"four"}) == local.end();
@@ -137,26 +137,26 @@ consteval bool owning_keys_work_at_compile_time() {
 static_assert(owning_keys_work_at_compile_time());
 
 inline constexpr std::array<std::pair<int, int>, 3> arr_items{{{7, 70}, {8, 80}, {9, 90}}};
-inline constexpr auto arr_map = tessera::make_map(arr_items);
+inline constexpr auto arr_map = tessera::make_phastr_map(arr_items);
 static_assert(arr_map.at(8) == 80 && arr_map.find(1) == arr_map.end());
 static_assert(!accepts_lookup<decltype(arr_map), long long>);
 static_assert(!accepts_lookup<decltype(arr_map), double>);
 static_assert(!accepts_lookup<decltype(arr_map), short>);
-inline constexpr auto reordered_arr_map = tessera::make_map(
+inline constexpr auto reordered_arr_map = tessera::make_phastr_map(
     std::to_array<std::pair<int, int>>({{9, 90}, {7, 70}, {8, 80}}));
 static_assert(arr_map == reordered_arr_map);
-inline constexpr auto changed_value_map = tessera::make_map(
+inline constexpr auto changed_value_map = tessera::make_phastr_map(
     std::to_array<std::pair<int, int>>({{7, 70}, {8, 80}, {9, 91}}));
 static_assert(!(arr_map == changed_value_map));
 inline constexpr std::pair<int, int> c_items[] = {{4, 40}, {5, 50}};
-inline constexpr auto c_map = tessera::make_map(c_items);
+inline constexpr auto c_map = tessera::make_phastr_map(c_items);
 static_assert(c_map.at(5) == 50 && c_map.size() == 2);
-inline constexpr auto empty = tessera::make_map<int, int>();
+inline constexpr auto empty = tessera::make_phastr_map<int, int>();
 static_assert(empty.empty() && empty.size() == 0 && empty.begin() == empty.end());
 static_assert(empty.find(0) == empty.end() && !empty.contains(42) && empty.count(1) == 0);
-inline constexpr auto empty_strings = tessera::make_map<std::string, int>();
+inline constexpr auto empty_strings = tessera::make_phastr_map<std::string, int>();
 static_assert(empty_strings.find("x") == empty_strings.end());
-inline constexpr auto singleton = tessera::make_map(std::to_array<std::pair<int, int>>({{7, 70}}));
+inline constexpr auto singleton = tessera::make_phastr_map(std::to_array<std::pair<int, int>>({{7, 70}}));
 static_assert(singleton.size() == 1 && singleton.at(7) == 70 && singleton.find(8) == singleton.end());
 
 consteval bool missing_at_throws_at_compile_time() {
@@ -171,7 +171,7 @@ static_assert(missing_at_throws_at_compile_time());
 
 consteval bool duplicate_key_rejected() {
     try {
-        (void)tessera::make_map(std::to_array<std::pair<int, int>>({{1, 10}, {1, 20}}));
+        (void)tessera::make_phastr_map(std::to_array<std::pair<int, int>>({{1, 10}, {1, 20}}));
     } catch (const tessera::construction_error& e) {
         return std::string_view{e.what()}.find("keys must be unique") != std::string_view::npos;
     }
@@ -181,7 +181,7 @@ static_assert(duplicate_key_rejected());
 
 consteval bool same_hash_rejected() {
     try {
-        (void)tessera::make_map(std::array{
+        (void)tessera::make_phastr_map(std::array{
             std::pair{collision_key{1}, 10}, std::pair{collision_key{2}, 20}});
     } catch (const tessera::construction_error& e) {
         return std::string_view{e.what()}.find("same 64-bit hash") != std::string_view::npos;
@@ -206,7 +206,7 @@ consteval auto random_items() {
     }
     return items;
 }
-inline constexpr auto random_257 = tessera::make_map(random_items<257>());
+inline constexpr auto random_257 = tessera::make_phastr_map(random_items<257>());
 static_assert(random_257.size() == 257);
 static_assert(random_257.at(random_items<257>()[256].first) == 256);
 
@@ -216,7 +216,7 @@ consteval auto counted_items() {
         items[i] = {counted_key{static_cast<int>(i)}, static_cast<int>(i)};
     return items;
 }
-inline constexpr auto counted_table = tessera::make_map(counted_items());
+inline constexpr auto counted_table = tessera::make_phastr_map(counted_items());
 
 // Every length 0..95, including embedded zero and high-bit bytes.
 consteval auto make_long_string_storage() {
@@ -238,7 +238,7 @@ consteval auto make_long_string_items() {
     for (std::size_t i = 0; i < items.size(); ++i) items[i] = {long_string_keys[i], static_cast<int>(i)};
     return items;
 }
-inline constexpr auto long_string_map = tessera::make_map(make_long_string_items());
+inline constexpr auto long_string_map = tessera::make_phastr_map(make_long_string_items());
 static_assert(long_string_map.size() == 96);
 constexpr bool all_long_strings_findable() {
     for (std::size_t i = 0; i < long_string_keys.size(); ++i) {
@@ -297,7 +297,7 @@ struct custom_equal {
         return a.value == b.value;
     }
 };
-inline constexpr auto custom_table = tessera::make_map<custom_key, int, 2, custom_hash, custom_equal>(
+inline constexpr auto custom_table = tessera::make_phastr_map<custom_key, int, 2, custom_hash, custom_equal>(
     std::array{std::pair{custom_key{1}, 10}, std::pair{custom_key{2}, 20}});
 static_assert(custom_table.at(custom_key{2}) == 20);
 static_assert(custom_table.find(custom_key{3}) == custom_table.end());
@@ -322,7 +322,7 @@ struct ci_equal {
 };
 inline constexpr std::array<std::pair<std::string_view, int>, 3> case_items{{
     {"Alpha", 1}, {"Beta", 2}, {"Gamma", 3}}};
-inline constexpr auto case_map = tessera::make_map<std::string_view, int, 3, ci_hash, ci_equal>(case_items);
+inline constexpr auto case_map = tessera::make_phastr_map<std::string_view, int, 3, ci_hash, ci_equal>(case_items);
 static_assert(case_map.at("ALPHA"sv) == 1);
 static_assert(case_map.find("beta"sv)->second == 2);
 static_assert(case_map.find(std::string{"GAMMA"})->second == 3);
@@ -348,7 +348,7 @@ consteval auto make_move_only_map() {
     items[0] = {1, move_only_value{10}};
     items[1] = {2, move_only_value{20}};
     items[2] = {3, move_only_value{30}};
-    return tessera::make_map(std::move(items));
+    return tessera::make_phastr_map(std::move(items));
 }
 inline constexpr auto moved_map = make_move_only_map();
 static_assert(moved_map.at(2).value == 20);
@@ -372,7 +372,7 @@ consteval auto make_pinned_map() {
         std::pair<int, pinned_value>{1, pinned_value{10}},
         std::pair<int, pinned_value>{2, pinned_value{20}},
         std::pair<int, pinned_value>{3, pinned_value{30}}};
-    return tessera::make_map(std::move(items));
+    return tessera::make_phastr_map(std::move(items));
 }
 inline constexpr auto pinned_map = make_pinned_map();
 static_assert(pinned_map.at(2).value == 20);
@@ -401,25 +401,25 @@ static_assert(supports_map_equality<decltype(arr_map)>);
 static_assert(!supports_map_equality<tessera::constexpr_map<int, non_comparable_value, 1>>);
 static_assert(find_is_nothrow<decltype(arr_map)>);
 
-inline constexpr auto empty_array = tessera::make_map(std::array<std::pair<int, int>, 0>{});
+inline constexpr auto empty_array = tessera::make_phastr_map(std::array<std::pair<int, int>, 0>{});
 static_assert(empty_array.empty() && empty_array.size() == 0);
 static_assert(empty_array.begin() == empty_array.end());
 static_assert(empty_array.find(0) == empty_array.end() && !empty_array.contains(0));
 static_assert(empty_array.verify());
 static_assert(empty == empty);
 static_assert(decltype(empty)::metadata_bits_per_key() == 0.0);
-inline constexpr auto singleton_alt = tessera::make_map(std::to_array<std::pair<int, int>>({{7, 71}}));
+inline constexpr auto singleton_alt = tessera::make_phastr_map(std::to_array<std::pair<int, int>>({{7, 71}}));
 static_assert(singleton == singleton && !(singleton == singleton_alt));
 
 inline constexpr auto color_items = std::to_array<std::pair<color, int>>({
     {color::red, 0xFF0000}, {color::green, 0x00FF00}, {color::blue, 0x0000FF}});
-inline constexpr auto color_map = tessera::make_map(color_items);
+inline constexpr auto color_map = tessera::make_phastr_map(color_items);
 static_assert(color_map.size() == 3 && color_map.at(color::green) == 0x00FF00);
 static_assert(color_map.find(color::blue)->second == 0x0000FF);
 static_assert(!accepts_lookup<decltype(color_map), std::uint8_t>);
 static_assert(!accepts_lookup<decltype(color_map), int>);
 
-inline constexpr auto std_hashed_map = tessera::make_map(std::to_array<std::pair<std_hashed_key, int>>({
+inline constexpr auto std_hashed_map = tessera::make_phastr_map(std::to_array<std::pair<std_hashed_key, int>>({
     {std_hashed_key{10}, 1}, {std_hashed_key{20}, 2}, {std_hashed_key{30}, 3}}));
 static_assert(std_hashed_map.at(std_hashed_key{20}) == 2);
 static_assert(std_hashed_map.find(std_hashed_key{40}) == std_hashed_map.end());
@@ -446,7 +446,7 @@ struct wrapped_equal {
         return lhs.value == rhs.value;
     }
 };
-inline constexpr auto wrapped_map = tessera::make_map<wrapped_key, int, 2, wrapped_hash, wrapped_equal>(
+inline constexpr auto wrapped_map = tessera::make_phastr_map<wrapped_key, int, 2, wrapped_hash, wrapped_equal>(
     std::array<std::pair<wrapped_key, int>, 2>{
         std::pair<wrapped_key, int>{wrapped_key{1}, 10},
         std::pair<wrapped_key, int>{wrapped_key{2}, 20}});
@@ -460,17 +460,17 @@ struct tagged_hash32 {
         return value * 2654435761u;
     }
 };
-inline constexpr auto hash32_map = tessera::make_map<std::uint32_t, int, 3, tagged_hash32>(
+inline constexpr auto hash32_map = tessera::make_phastr_map<std::uint32_t, int, 3, tagged_hash32>(
     std::to_array<std::pair<std::uint32_t, int>>({{1, 10}, {2, 20}, {3, 30}}));
 static_assert(hash32_map.at(2u) == 20);
 static_assert(hash32_map.find(4u) == hash32_map.end());
 
-inline constexpr auto throwing_hash_map = tessera::make_map<int, int, 4, throwing_hash, std::equal_to<>>(
+inline constexpr auto throwing_hash_map = tessera::make_phastr_map<int, int, 4, throwing_hash, std::equal_to<>>(
     std::array<std::pair<int, int>, 4>{
         std::pair<int, int>{1, 10}, std::pair<int, int>{2, 20},
         std::pair<int, int>{3, 30}, std::pair<int, int>{4, 40}});
 inline constexpr auto throwing_equal_map =
-    tessera::make_map<int, int, 4, tessera::default_hash<int>, throwing_equal>(
+    tessera::make_phastr_map<int, int, 4, tessera::default_hash<int>, throwing_equal>(
         std::array<std::pair<int, int>, 4>{
             std::pair<int, int>{1, 10}, std::pair<int, int>{2, 20},
             std::pair<int, int>{3, 30}, std::pair<int, int>{4, 40}});
@@ -480,7 +480,7 @@ static_assert(!find_is_nothrow<decltype(throwing_equal_map)>);
 inline constexpr std::array<std::pair<std::string_view, int>, 3> case_items_alt{{
     {"ALPHA", 1}, {"beta", 2}, {"Gamma", 3}}};
 inline constexpr auto case_map_alt =
-    tessera::make_map<std::string_view, int, 3, ci_hash, ci_equal>(case_items_alt);
+    tessera::make_phastr_map<std::string_view, int, 3, ci_hash, ci_equal>(case_items_alt);
 static_assert(case_map == case_map_alt);
 // digest is a layout fingerprint: keys that hash and compare equal produce the
 // same layout even when their stored spelling differs.
@@ -508,7 +508,7 @@ consteval auto make_boundary_items() {
     return items;
 }
 inline constexpr auto boundary_items = make_boundary_items();
-inline constexpr auto boundary_map = tessera::make_map(boundary_items);
+inline constexpr auto boundary_map = tessera::make_phastr_map(boundary_items);
 static_assert(boundary_map.size() == boundary_count);
 static_assert(boundary_map.verify());
 static_assert(boundary_map.at(std::string_view{boundary_storage.data(), 0}) == 0);
@@ -526,7 +526,7 @@ inline constexpr std::array<std::pair<std::string_view, int>, 7> special_items{{
     {std::string_view{"\x80", 1}, 5},
     {std::string_view{"\xFF\x00\x80", 3}, 6},
 }};
-inline constexpr auto special_map = tessera::make_map(special_items);
+inline constexpr auto special_map = tessera::make_phastr_map(special_items);
 static_assert(special_map.verify());
 static_assert(special_map.at("") == 0);
 static_assert(special_map.at(std::string_view{"a\0b", 3}) == 2);
@@ -539,9 +539,9 @@ inline constexpr std::array<std::pair<std::string, int>, 3> owning_special_items
     {std::string{"a\0b", 3}, 1},
     {std::string{"\xFF", 1}, 2},
 }};
-inline constexpr auto owning_special_map = tessera::make_map(owning_special_items);
+inline constexpr auto owning_special_map = tessera::make_phastr_map(owning_special_items);
 consteval bool owning_special_compiles_at_compile_time() {
-    const auto local = tessera::make_map(owning_special_items);
+    const auto local = tessera::make_phastr_map(owning_special_items);
     return local.verify() && local.at("") == 0 &&
            local.at(std::string_view{"a\0b", 3}) == 1 &&
            local.find(std::string_view{"a\0c", 3}) == local.end();
@@ -550,8 +550,8 @@ static_assert(owning_special_compiles_at_compile_time());
 
 
 // N=511/512 boundary of the small-table bucket geometry.
-inline constexpr auto random_511 = tessera::make_map(random_items<511>());
-inline constexpr auto random_512 = tessera::make_map(random_items<512>());
+inline constexpr auto random_511 = tessera::make_phastr_map(random_items<511>());
+inline constexpr auto random_512 = tessera::make_phastr_map(random_items<512>());
 static_assert(random_511.size() == 511 && random_512.size() == 512);
 static_assert(random_511.verify());
 static_assert(random_512.verify());
@@ -615,7 +615,7 @@ TEST(ConstexprMap, RuntimeLookupAndErrors) {
 }
 
 TEST(ConstexprMap, RandomLayoutAndLookup) {
-    const auto table = tessera::make_map(random_items<4096>());
+    const auto table = tessera::make_phastr_map(random_items<4096>());
     const auto items = random_items<4096>();
     EXPECT_EQ(table.size(), 4096u);
     std::array<bool, 4096> seen{};
@@ -761,7 +761,7 @@ static_assert(http_copy.digest() == http.digest());
 static_assert(http.digest() != random_257.digest());
 
 // The same key set always gives the same layout, independent of input order.
-inline constexpr auto http_reordered = tessera::make_map(
+inline constexpr auto http_reordered = tessera::make_phastr_map(
     std::to_array<std::pair<std::string_view, int>>({{"INTERNAL ERROR", 500},
                                                       {"TOO MANY REQUESTS", 429},
                                                       {"UNPROCESSABLE CONTENT", 422},

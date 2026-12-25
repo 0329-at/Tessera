@@ -25,9 +25,18 @@ target("tessera_demo")
 
 target("tessera_tests")
     set_kind("binary")
-    add_files("tests/tessera_tests.cpp", "tests/hash_verification_test.cpp")
+    add_files("tests/tessera_tests.cpp", "tests/hash_verification_test.cpp",
+              "tests/refactor_tests.cpp",
+              "tests/adaptive_tests.cpp", "tests/resource_tests.cpp")
     add_includedirs("include")
     add_packages("gtest")
     -- The randomized N=4096 table exceeds GCC's default constant-evaluation
     -- allowance; CMake passes the same option to this target.
     add_cxflags("-fconstexpr-ops-limit=1000000000")
+
+target("tessera_lookup_benchmark")
+    set_default(false)
+    set_kind("binary")
+    add_files("benchmarks/lookup.cpp")
+    add_includedirs("include")
+    add_cxflags("-O3", "-fconstexpr-ops-limit=1000000000")

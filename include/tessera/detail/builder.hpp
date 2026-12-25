@@ -1,8 +1,10 @@
 #ifndef TESSERA_DETAIL_BUILDER_HPP
 #define TESSERA_DETAIL_BUILDER_HPP
 
-// Entry-array plumbing for make_map: copying a C array of entries and applying
-// the solver's slot permutation.
+// Construction pipeline for make_map: solve the layout, apply the slot
+// permutation and transfer the finished state into the immutable map.
+
+#include <tessera/detail/solver.hpp>
 
 #include <array>
 #include <cstddef>
@@ -10,7 +12,12 @@
 #include <type_traits>
 #include <utility>
 
-namespace tessera::detail {
+namespace tessera {
+
+template <class Key, class Value, std::size_t N, class Hash, class KeyEqual>
+class constexpr_map;
+
+namespace detail {
 
 // Copy a C array of entries into a std::array.  A pack expansion is the only
 // way to build that array without requiring a default constructor.
@@ -60,6 +67,25 @@ constexpr void permute_items(std::array<std::pair<Key, Value>, N>& items,
     }
 }
 
-} // namespace tessera::detail
+struct map_builder {
+    template <class Key, class Value, std::size_t N, class Hash, class KeyEqual>
+    static constexpr auto build(std::array<std::pair<Key, Value>, N> entries) {
+        phastr_solution<N> solution = phastr_build<Key, Hash, KeyEqual, N>(
+            [&entries](std::size_t i) -> const Key& { return entries[i].first; });
+        if constexpr (std::is_move_assignable_v<std::pair<Key, Value>>) {
+            permute_items(entries, solution.slot_sources);
+            return constexpr_map<Key, Value, N, Hash, KeyEqual>{
+                std::move(entries), std::move(solution.layout)};
+        } else {
+            auto permuted = reorder_items(entries, solution.slot_sources,
+                                          std::make_index_sequence<N>{});
+            return constexpr_map<Key, Value, N, Hash, KeyEqual>{
+                std::move(permuted), std::move(solution.layout)};
+        }
+    }
+};
+
+} // namespace detail
+} // namespace tessera
 
 #endif // TESSERA_DETAIL_BUILDER_HPP

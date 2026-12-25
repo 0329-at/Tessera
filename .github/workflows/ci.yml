@@ -34,6 +34,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=g++-16
           -DTESSERA_BUILD_TESTS=ON
           -DTESSERA_BUILD_DEMO=ON
+          -DTESSERA_BUILD_BENCHMARKS=ON
       - name: Build tests and demo
         run: cmake --build build/ci --parallel 2
       - name: Run tests
