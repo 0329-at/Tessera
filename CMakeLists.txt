@@ -67,17 +67,3 @@ if(TESSERA_BUILD_TESTS)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_compile_failure.cmake)
     endforeach()
 endif()
-
-option(TESSERA_BUILD_BENCHMARKS "Build standalone lookup benchmarks" OFF)
-if(TESSERA_BUILD_BENCHMARKS)
-    add_executable(tessera_lookup_benchmark benchmarks/lookup.cpp)
-    target_link_libraries(tessera_lookup_benchmark PRIVATE tessera::tessera)
-    tessera_enable_warnings(tessera_lookup_benchmark)
-    target_compile_options(tessera_lookup_benchmark PRIVATE
-        -O3 -fconstexpr-ops-limit=1000000000)
-    add_executable(tessera_runtime_matrix EXCLUDE_FROM_ALL benchmarks/runtime_matrix.cpp)
-    target_link_libraries(tessera_runtime_matrix PRIVATE tessera::tessera)
-    tessera_enable_warnings(tessera_runtime_matrix)
-    target_compile_options(tessera_runtime_matrix PRIVATE
-        -O3 -fconstexpr-ops-limit=1000000000)
-endif()

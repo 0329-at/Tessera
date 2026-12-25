@@ -13,20 +13,17 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Tessera requires C++26 constexpr containers and constexpr exceptions
-# (P3372/P3068).  GCC 16 on Ubuntu 26.04 is the supported CI compiler; Clang
-# and MSVC are not tracked yet.
 jobs:
-  linux:
-    name: Linux GCC 16
+  gcc16:
+    name: GCC 16 / C++26
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Install compiler and Ninja
+      - name: Install compiler and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build g++-16
+          sudo apt-get install --yes ninja-build g++-16
       - name: Configure
         run: >
           cmake -S . -B build/ci -G Ninja
@@ -34,10 +31,11 @@ jobs:
           -DCMAKE_CXX_COMPILER=g++-16
           -DTESSERA_BUILD_TESTS=ON
           -DTESSERA_BUILD_DEMO=ON
-          -DTESSERA_BUILD_BENCHMARKS=ON
       - name: Build tests and demo
         run: cmake --build build/ci --parallel 2
       - name: Run tests
         run: ctest --test-dir build/ci --output-on-failure
       - name: Run std::print demo
         run: ./build/ci/tessera_demo
+      - name: Validate README examples
+        run: python3 scripts/check_readme_examples.py --compiler g++-16

@@ -33,10 +33,3 @@ target("tessera_tests")
     -- The randomized N=4096 table exceeds GCC's default constant-evaluation
     -- allowance; CMake passes the same option to this target.
     add_cxflags("-fconstexpr-ops-limit=1000000000")
-
-target("tessera_lookup_benchmark")
-    set_default(false)
-    set_kind("binary")
-    add_files("benchmarks/lookup.cpp")
-    add_includedirs("include")
-    add_cxflags("-O3", "-fconstexpr-ops-limit=1000000000")

@@ -1,176 +1,273 @@
 # Tessera
 
-Tessera is a header-only C++26 library for read-only maps over a fixed set of keys. It has no external library dependencies and uses standard-library key types, including `std::string_view` and `std::string`. GCC 16 with C++26 is the supported build environment.
+[![CI](https://github.com/0329-at/Tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/0329-at/Tessera/actions/workflows/ci.yml)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-The public entry point is `<tessera/tessera.hpp>`. Create maps with the STL-style `make_map` factory shown below. Backend selection is automatic.
+**English** | [简体中文](README.zh-CN.md)
 
-## STL-style initialization
+Tessera is a header-only C++26 **compile-time read-only map** with no runtime dependencies, for a fixed key set. `make_map` chooses the backend and layout during constant evaluation; runtime performs lookups only.
 
-Specify the key and value types once and supply ordinary braced pairs. The factory deduces the number of elements. Construction and backend selection take place during constant evaluation.
+## Philosophy
+
+With a known key set, much of the work need not wait for runtime. `make_map` is a `consteval` function: the compiler rejects duplicate keys, chooses among `direct`, string-feature search, seed search, and PHastR, and determines the slot layout. Runtime only locates and verifies entries. This trades compilation time and compiler memory for a shorter query path. `build_options` caps construction work; these are not hard compiler-resource limits—see [adjusting compile-time budgets](#adjusting-compile-time-budgets).
+
+## Compile-time algorithms
+
+The builder first detects duplicate keys. Under the default policies it chooses a dedicated path from the key type and compile-time budgets; custom policies and other multi-key configurations use the `phastr` fallback.
+
+| Path | Compile-time work |
+| --- | --- |
+| `direct` | Compute the range and span of an integer or enum key set. If compact enough, address by offset; an ordered contiguous range can use the declaration index directly without a slot table. |
+| `selected_bytes` | For default-policy strings with `N <= 256`: sort and group by current features, score byte positions with a counting histogram, and choose up to seven; combine them with length and search for slots. |
+| `perfect_hash` | Try seeds for key signatures, mix them, and map to a power-of-two slot count; adopt a collision-free candidate. |
+| `phastr` | Fallback: use 8-bit seeds, rotated layouts, and bucket placement; bump unplaceable keys to later levels and remap. |
+
+These searches are driven by `consteval`; candidate enumeration does not run at runtime. `report()` gives the chosen backend, logical slot count, metadata size, and counters for seed search, feature scoring, and fallback attempts. [Build budgets](#adjusting-compile-time-budgets) limit some of this work.
+
+## Quick start
+
+Requires C++26 and GCC 16.2. Add the `include` directory to the compiler search path. Examples use `std::print`, which requires linking `stdc++exp` with GCC 16.
 
 ```cpp
 #include <tessera/tessera.hpp>
+
+#include <print>
 #include <string_view>
 
-constexpr auto codes = tessera::make_map<int, std::string_view>({
-    {200, "OK"},
-    {404, "Not Found"},
-    {500, "Internal Error"}
+constexpr auto methods = tessera::make_map<std::string_view, std::string_view>({
+    {"GET", "read"},
+    {"POST", "create"},
+    {"PATCH", "partial update"},
 });
-static_assert(codes.at(200) == "OK");
 
-constexpr auto methods = tessera::make_map<std::string_view, int>({
-    {"GET", 1},
-    {"POST", 2},
-    {"PATCH", 3}
-});
-static_assert(methods.contains("GET"));
+static_assert(methods.size() == 3);
+static_assert(methods.at("POST") == "create");
+static_assert(!methods.contains("DELETE"));
+static_assert(methods.verify());
 
-auto found = methods.find("POST");
-if (found != methods.end()) {
-    int code = found->second;
-    // Use code.
+int main() {
+  for (const auto& [method, action] : methods) {
+    std::println("{} -> {}", method, action);
+  }
+
+  if (const auto it = methods.find("POST"); it != methods.end()) {
+    const auto& [method, action] = *it;
+    std::println("runtime lookup: {} -> {}", method, action);
+  }
 }
 ```
 
-The result is an `adaptive_map<Key, Value, N>`. The map stores its pairs in declaration order and exposes const iterators. Values need no default constructor. The map is read-only and provides no insertion, erasure, `operator[]`, or value mutation.
+```bash
+g++ -std=c++26 -O2 -Iinclude example.cpp -lstdc++exp -o example
+./example
+```
 
-### Array construction
+`find` returns a const iterator, equal to `end()` on a miss. `static_assert(methods.verify())` checks during constant evaluation that every member key locates its own entry. Structured bindings unpack entries into named keys and values.
 
-An existing `std::array<std::pair<Key, Value>, N>` can also supply the pairs. Its contents must be available during constant evaluation. Use the zero-argument factory for an empty map.
+## Build from an array
+
+A `std::array<std::pair<Key, Value>, N>` can be passed directly to the factory; use `make_map<Key, Value>()` for an empty map.
 
 ```cpp
+#include <tessera/tessera.hpp>
+
 #include <array>
+#include <print>
+#include <string_view>
 #include <utility>
 
-constexpr std::array<std::pair<int, int>, 2> entries{{
-    {10, 100}, {11, 200}
-}};
-constexpr auto numbers = tessera::make_map(entries);
-constexpr auto empty = tessera::make_map<int, int>();
-static_assert(numbers.at(10) == 100);
-static_assert(empty.empty());
+constexpr auto responses = std::to_array<std::pair<int, std::string_view>>({
+    {200, "OK"},
+    {404, "Not Found"},
+    {500, "Internal Error"},
+});
+constexpr auto status_text = tessera::make_map(responses);
+
+int main() {
+  constexpr auto status = 404;
+  if (const auto it = status_text.find(status); it != status_text.end()) {
+    const auto& [code, text] = *it;
+    std::println("{} {}", code, text);
+  }
+}
 ```
 
-`adaptive_map` can be constructed directly from the same array. Its template parameters are `Key`, `Value`, `N`, `Hash`, `Equal`, and `Options`, with defaults for the last three. The array factory exposes the same template parameters. A custom hash and equality policy must support constant evaluation during construction.
+## Real-world examples
 
-## Lookup and string keys
+The complete tables below use the repository's `src/datasets.hpp`; compile from the repository root with `-I.` and the quick-start command linking `stdc++exp`. The data is evaluated at compile time; runtime only queries.
 
-The public lookup and inspection API includes the following operations.
+### Element atomic mass
 
-| Operation | Result |
-| --- | --- |
-| `find(query)` | Const iterator to the pair, or `end()` on a miss |
-| `contains(query)` | Membership as `bool` |
-| `count(query)` | `1` for a hit, `0` for a miss |
-| `at(query)` | Const reference to the value, throws `tessera::out_of_range` on a miss |
-| `value_assume_present(query)` | Const reference to the value, with a precondition that the key exists |
-| `size()`, `empty()` | Element count and emptiness |
-| `begin()`, `end()`, `cbegin()`, `cend()` | Const iteration in declaration order |
-| `verify()` | Compile-time verification that every stored key is found |
-| `report()` | Construction and metadata statistics |
-
-With the default policies, string-keyed maps accept string literals, `const char*`, `std::string_view`, and `std::string` queries. Ordinary string queries are converted to a view once per lookup and that view is reused for lookup and equality checking. Integer and enum queries must have the key type. Unsupported queries are rejected by compile-time constraints.
-
-`std::string_view` keys borrow their character storage. String literals have sufficient lifetime. Other referenced storage must outlive the map. `std::string` keys own their characters, subject to the standard library and constant-evaluation rules. In particular, dynamically allocated string storage cannot generally escape constant evaluation into a persistent `constexpr` object. Tessera provides no separate string class.
-
-## Build report
-
-`report()` returns a `build_report`. `backend_name(report.algorithm)` gives the selected backend name.
-
-| Field | Meaning |
-| --- | --- |
-| `algorithm` | Selected lookup backend |
-| `key_count` | Number of stored pairs |
-| `slot_count` | Logical slot count of the selected layout |
-| `metadata_bytes` | `sizeof` the persistent lookup state, excluding stored pairs |
-| `search_attempts` | Seed candidates tried across slot sizes |
-| `selected_byte_count` | String-byte positions retained by the selected layout |
-| `feature_work` | Keys scanned while scoring candidate string-byte positions |
-| `fallback_attempts` | PHastR last-level placement attempts |
-
-The builder selects among the following internal paths.
-
-- `empty` and `singleton` handle zero and one key.
-- `direct` handles integer ranges, including supported layouts with holes or reordered declarations. An identity range can calculate the declaration position directly.
-- `selected_bytes` selects at most seven string-byte positions, combines them with length, and searches for a collision-free slot mapping.
-- `perfect_hash` performs the general single-candidate seed search.
-- `phastr` retains PHastR as the internal fallback and comparison baseline when the other search paths are unavailable or unsuccessful.
-
-For `selected_bytes` and `perfect_hash`, lookup computes a candidate slot and checks the complete key. String length or prefix checks can reject a query earlier. The direct path validates the range mapping. Backend choice is an implementation detail and provides no universal speed guarantee.
-
-The three work counters describe separate construction stages. They are not compiler operation counts or elapsed-time estimates. `feature_work` increases by `N` for each candidate byte position scored. It excludes sorting, signature updates, duplicate validation, and other setup. `fallback_attempts` counts last-level attempts, excluding earlier PHastR placement and hashing work. Counters retain work spent on unsuccessful search paths before the final backend is selected.
-
-The object type and storage capacity depend on template parameters. With the default policies, fast slot capacity is `bit_ceil(16 * N)` for integer, enum, and standard string keys when `2 <= N <= 256`. Integer and enum maps use `bit_ceil(2 * N)` when `257 <= N <= 4096`, so `direct` remains available when the range fits that capacity and the metadata budget. Other configurations have no fast slot storage and use PHastR for two or more keys. String feature selection is available for up to 256 keys.
-
-Fast storage and fallback storage share a variant whose size accommodates its largest alternative. A small logical layout therefore retains the capacity reserved by the map type, including when direct lookup needs no source-slot table. `metadata_bytes` includes the description, reserved capacity, alignment, and variant overhead. Use it together with `sizeof(map)` when assessing storage. `slot_count` alone does not describe object size.
-
-## Build options and limits
-
-Pass a constant `build_options` value through the `Options` template parameter of `adaptive_map` or the array factory.
-
-| Option | Default | Scope |
-| --- | --- | --- |
-| `optimize` | `objective::lookup_latency` | Construction objective, alternatively `objective::table_size` |
-| `search_budget` | `100'000` | Seed candidates across slot sizes |
-| `feature_search_budget` | `1'000'000` | Key scans used to score candidate string-byte positions |
-| `phastr_attempt_budget` | `1000` | PHastR last-level placement attempts |
-| `max_table_bytes` | `65'536` | Persistent lookup metadata, including reserved capacity |
+Element symbol to standard atomic weight, 92 entries; unknown symbols miss.
 
 ```cpp
+#include <tessera/tessera.hpp>
+
+#include "src/datasets.hpp"
+
+#include <print>
+#include <string_view>
+
+constexpr auto atomic_mass = tessera::make_map(tessera_datasets::elements);
+static_assert(atomic_mass.size() == tessera_datasets::element_count);
+static_assert(atomic_mass.verify());
+
+int main() {
+  for (const std::string_view symbol : {"Fe", "Au", "Xx"}) {
+    if (const auto it = atomic_mass.find(symbol); it != atomic_mass.end()) {
+      const auto& [name, mass] = *it;
+      std::println("{}: {:.3f} u", name, mass);
+    } else {
+      std::println("{}: unknown element", symbol);
+    }
+  }
+}
+```
+
+### RNA codon translation
+
+Complete table of 64 RNA codons; `*` marks a stop. The program translates `AUGUUUUGGUAA` to `MFW`.
+
+```cpp
+#include <tessera/tessera.hpp>
+
+#include "src/datasets.hpp"
+
+#include <cstddef>
+#include <print>
+#include <string>
+#include <string_view>
+
+constexpr auto codon_table = tessera::make_map(tessera_datasets::codons);
+static_assert(codon_table.size() == tessera_datasets::codon_count);
+
+std::string translate(std::string_view rna) {
+  std::string protein;
+  for (std::size_t offset = 0; offset + 3 <= rna.size(); offset += 3) {
+    const auto it = codon_table.find(rna.substr(offset, 3));
+    if (it == codon_table.end()) {
+      protein += '?';
+      continue;
+    }
+    if (it->second == '*')
+      break;
+    protein += it->second;
+  }
+  return protein;
+}
+
+int main() {
+  if (const auto it = codon_table.find("AUG"); it != codon_table.end()) {
+    const auto& [codon, amino] = *it;
+    std::println("{} -> {}", codon, amino);
+  }
+  std::println("AUGUUUUGGUAA -> {}", translate("AUGUUUUGGUAA"));
+}
+```
+
+### Stock ticker lookup
+
+135 stock ticker sample quotes, including varied key lengths and the dotted `BRK.B`. Prices are illustrative values from `src/datasets.hpp`, not live market data.
+
+```cpp
+#include <tessera/tessera.hpp>
+
+#include "src/datasets.hpp"
+
+#include <print>
+#include <string_view>
+
+using namespace std::literals;
+
+constexpr auto quotes = tessera::make_map(tessera_datasets::tickers);
+
+int main() {
+  for (const auto symbol : {"NVDA"sv, "BRK.B"sv, "NOPE"sv}) {
+    if (const auto it = quotes.find(symbol); it != quotes.end()) {
+      const auto& [ticker, price] = *it;
+      std::println("{}: {:.2f}", ticker, price);
+    } else {
+      std::println("{}: not listed", symbol);
+    }
+  }
+}
+```
+
+## Adjust compile-time budgets
+
+`adaptive_map` template arguments are `Key, Value, N, Hash, Equal, Options`. When passing custom `build_options`, use the array overload with its full template arguments.
+
+```cpp
+#include <tessera/tessera.hpp>
+
+#include <array>
+#include <functional>
+#include <print>
+#include <string_view>
+#include <utility>
+
+constexpr auto responses = std::to_array<std::pair<int, std::string_view>>({
+    {404, "Not Found"},
+    {429, "Too Many Requests"},
+    {500, "Internal Error"},
+});
 constexpr tessera::build_options options{
     .search_budget = 4096,
+    .max_table_bytes = 16 * 1024,
     .feature_search_budget = 100'000,
-    .phastr_attempt_budget = 1000
+    .phastr_attempt_budget = 256,
 };
-constexpr auto tuned = tessera::make_map<
-    int, int, 2, tessera::default_hash<int>, std::equal_to<>, options>(entries);
+constexpr auto errors =
+    tessera::make_map<int, std::string_view, responses.size(), tessera::default_hash<int>,
+                      std::equal_to<>, options>(responses);
+
+static_assert(errors.verify());
+
+int main() {
+  const auto report = errors.report();
+  std::println("backend={} metadata={} feature_work={}", tessera::backend_name(report.algorithm),
+               report.metadata_bytes, report.feature_work);
+  for (const auto& [code, message] : errors) {
+    std::println("{} {}", code, message);
+  }
+}
 ```
 
-The example reuses `entries` from the array example. Each budget applies independently.
+| Option | Default | Limit |
+| --- | --- | --- |
+| `optimize` | `objective::lookup_latency` | Construction preference; also `table_size` |
+| `search_budget` | `100'000` | Seed candidates attempted |
+| `feature_search_budget` | `1'000'000` | Keys scanned for feature scoring, `N` per candidate position |
+| `phastr_attempt_budget` | `1000` | PHastR last-level placement attempts |
+| `max_table_bytes` | `65'536` | Persistent lookup state including reserved capacity; checked before search |
 
-- `feature_search_budget = 0` skips greedy feature selection. If a full candidate-position scan would exceed the remaining budget, selection stops and the builder uses full-key signatures for seed search.
-- `search_budget = 0` skips seed search. Direct layouts can still succeed. Other inputs may require PHastR.
-- PHastR construction fails if it needs further last-level placement attempts after exhausting `phastr_attempt_budget`. A zero budget permits no such attempts.
-- `max_table_bytes` is checked against the map type's persistent lookup state before search begins. Exceeding it fails constant evaluation. Selecting a smaller logical layout cannot shrink fixed storage.
-- These options do not bound total compilation time or compiler memory. Duplicate checking, sorting, hashing, earlier PHastR placement, and compiler overhead also consume resources. Use compiler constant-evaluation limits, external timeouts, and controlled build parallelism for resource protection.
-- Construction is `consteval`. Keys and values must be suitable for constant evaluation, and duplicate keys are rejected during construction.
-- Runtime lookup reads the backend parameters stored in the map object. Compile-time construction alone does not guarantee that a compiler folds every lookup into constants.
+Setting `feature_search_budget` or `search_budget` to `0` skips that search. `direct` can still succeed; other configurations may fall back to PHastR. The PHastR budget counts last-level attempts only. These budgets do not guarantee total compilation time or compiler memory; also set the compiler's constant-evaluation operation limit and external timeouts.
 
-## Building
+## API at a glance
 
-Include `<tessera/tessera.hpp>` and make the repository's `include` directory available to the compiler, or link the CMake interface target `tessera::tessera`. The library itself requires no external package or linked binary. The demo uses `<print>` and requires `stdc++exp` with GCC. The test configuration downloads GoogleTest.
+| Operation | Behavior |
+| --- | --- |
+| `find(query)` | Returns `const_iterator`; `end()` on a miss |
+| `contains(query)` / `count(query)` | Membership check; hit count is `1` |
+| `at(query)` | Returns `const Value&`; throws `out_of_range` on a miss |
+| `value_assume_present(query)` | Returns a const value reference; caller guarantees the key exists, full equality check omitted |
+| `begin()` / `end()` | Read-only iteration in declaration order; `size()` and `empty()` report its size |
+| `verify()` | `consteval` validation |
+| `report()` | Backend, slot count, metadata size, and search counters |
 
-Direct compilation of the demo uses the following commands.
+With default policies, integer and enum queries require the exact key type. `std::string_view` and `std::string` keys accept string literals, `const char*`, `std::string_view`, and `std::string`. A `std::string_view` borrows characters and the referenced storage must outlive the map. Dynamic `std::string` allocations generally cannot become persistent `constexpr` objects.
+
+## Build and test
 
 ```bash
-g++ -std=c++26 -O2 -Iinclude src/main.cpp -o tessera_demo -lstdc++exp
-./tessera_demo
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+./build/tessera_demo
 ```
 
-Build and run the test suite with CMake 3.30 or later.
-
-```bash
-cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/ci --parallel 4
-ctest --test-dir build/ci --output-on-failure
-./build/ci/tessera_demo
-```
-
-The optional benchmark target can be built separately.
-
-```bash
-cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release -DTESSERA_BUILD_TESTS=OFF -DTESSERA_BUILD_DEMO=OFF -DTESSERA_BUILD_BENCHMARKS=ON
-cmake --build build/bench --parallel 4 --target tessera_lookup_benchmark
-./build/bench/tessera_lookup_benchmark
-```
-
-See [the measurement guide](benchmarks/PERFORMANCE.md) for the runtime matrix, compile-resource probes, measurement boundaries, and the status of before/after results.
-
-## Demo
-
-The demo uses ordinary braced pairs for HTTP methods, RNA codons, and dense integer keys. It prints backend reports and demonstrates iterator-returning `find`, `at`, and membership checks.
+Tests fetch GoogleTest 1.17.0 through CMake. Source style uses the repository's `.clang-format` and can be applied with `clice format --workspace . <file>`.
 
 ## License
 
-[MITNC-1.0](LICENSE) is a source-available license derived from MIT. Anthropic, PBC and its affiliates are excluded as described by the license. See [LICENSE](LICENSE) for the complete terms.
+[MITNC-1.0](LICENSE) is a source-available license derived from MIT. Anthropic, PBC and its affiliates are excluded from the license; see [LICENSE](LICENSE) for the complete terms.
