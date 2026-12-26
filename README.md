@@ -175,16 +175,6 @@ int main() {
 }
 ```
 
-## API at a glance
-
-| Call | Result |
-| --- | --- |
-| `find(query)` | Returns a `const_iterator`; returns `end()` when the key is not in the table |
-| `contains(query)` / `count(query)` | Whether the key exists; when present, `count` returns `1` |
-| `operator[](query)` | Returns a read-only reference to the value; throws `tessera::out_of_range` when not found, and never inserts |
-| `operator==(other)` | Compares mappings through the policies and `Value ==`, independent of declaration order |
-| `size()` / `empty()` / `begin()` / `end()` / `cbegin()` / `cend()` | Element count, emptiness, and read-only iteration in declaration order |
-
 ## Build and test
 
 Build the repository's demo and tests from the Tessera repository root:

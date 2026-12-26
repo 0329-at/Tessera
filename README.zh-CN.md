@@ -177,16 +177,6 @@ int main() {
 }
 ```
 
-## API 速览
-
-| 调用 | 结果 |
-| --- | --- |
-| `find(query)` | 返回 `const_iterator`；不在表里就返回 `end()` |
-| `contains(query)` / `count(query)` | 判断键是否存在；存在时 `count` 返回 `1` |
-| `operator[](query)` | 返回值的只读引用；找不到时抛出 `tessera::out_of_range`，不会插入 |
-| `operator==(other)` | 通过策略与 `Value ==` 比较映射，与声明顺序无关 |
-| `size()` / `empty()` / `begin()` / `end()` / `cbegin()` / `cend()` | 元素个数、判空，以及按声明顺序的只读迭代 |
-
 
 ## 构建与测试
 
