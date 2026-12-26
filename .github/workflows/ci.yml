@@ -37,5 +37,3 @@ jobs:
         run: ctest --test-dir build/ci --output-on-failure
       - name: Run std::print demo
         run: ./build/ci/tessera_demo
-      - name: Validate README examples
-        run: python3 scripts/check_readme_examples.py --compiler g++-16

@@ -71,25 +71,6 @@ target_link_libraries(my_app PRIVATE tessera::tessera)
 
 When embedded, `TESSERA_BUILD_DEMO` and `TESSERA_BUILD_TESTS` default to OFF, so GoogleTest is not fetched and no demo is built; in a top-level build of this repository both default to ON. CMake 3.30 or newer is required.
 
-### CMake: install and find_package
-
-Install from the Tessera repository into a prefix:
-
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DTESSERA_BUILD_DEMO=OFF -DTESSERA_BUILD_TESTS=OFF
-cmake --install build --prefix /path/to/tessera
-```
-
-In the consumer project:
-
-```cmake
-find_package(Tessera CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE tessera::tessera)
-```
-
-Configure the consumer with `-DCMAKE_PREFIX_PATH=/path/to/tessera` (or `-DTessera_DIR=/path/to/tessera/lib/cmake/Tessera`). The installation contains the headers under `include/tessera/` and the package files under `lib/cmake/Tessera/`.
-
 ### Manual compilation
 
 Tessera has no library binary to link; add the include directory and enable C++26 with `-freflection`:
@@ -250,14 +231,7 @@ A `std::string_view` key does not own its characters, so the source buffer must 
 
 | File | Responsibility |
 | --- | --- |
-| `include/tessera/phastr_map.hpp` | Public `phastr_map`, `make_map`, lookup and iteration API; `build()` moves the solved data into the map |
-| `include/tessera/detail/hash.hpp` | 64-bit hash primitives: 128-bit multiply and MUM, single-MUM short strings, folded medium blocks, XXH64 for long keys |
-| `include/tessera/detail/policy.hpp` | `default_hash`, query concept `safe_query`, string comparison fast path, hash normalization |
-| `include/tessera/detail/layout.hpp` | Level geometry, layout parameters, runtime layout state and the `phastr_lookup_source` lookup core |
-| `include/tessera/detail/placement.hpp` | Single-level construction: window scheduling, bit-parallel rotation search, cost evaluation and slot marking |
-| `include/tessera/detail/solver.hpp` | Constant-evaluation driver: collision checks, levels, last-level retries, remap rewrite and metadata freezing |
-| `include/tessera/exceptions.hpp` | `construction_error` and `out_of_range` |
-| `cmake/TesseraConfig.cmake.in` | Package config template for `find_package(Tessera CONFIG)` after installation |
+| `include/tessera/tessera.hpp` | Single public header: exceptions, 64-bit hash primitives, query policies, PHastR layout metadata, level placement, constant-evaluation solver, and the `phastr_map` / `make_map` API |
 
 ### Compile-time construction
 

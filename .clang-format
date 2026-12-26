@@ -1,9 +1,9 @@
 BasedOnStyle: Google
 
-# 列宽限制（Google 默认 80，许多团队会放宽到 100 或 120）
+# 列宽限制（Google 默认 80
 ColumnLimit: 100
 
-# 指针/引用对齐方式（Google 允许两者，但推荐保持一致）
+# 指针/引用对齐方式（
 DerivePointerAlignment: false
 PointerAlignment: Left
 

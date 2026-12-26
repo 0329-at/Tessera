@@ -1,14 +1,10 @@
 cmake_minimum_required(VERSION 3.30)
 project(Tessera VERSION 1.0.0 LANGUAGES CXX)
 
-include(CMakePackageConfigHelpers)
-include(GNUInstallDirs)
-
 add_library(tessera INTERFACE)
 add_library(tessera::tessera ALIAS tessera)
 target_include_directories(tessera INTERFACE
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 target_compile_features(tessera INTERFACE cxx_std_26)
 # std::define_static_array in <meta> is still behind GCC's reflection flag.
 target_compile_options(tessera INTERFACE -freflection)
@@ -68,22 +64,3 @@ if(TESSERA_BUILD_TESTS)
             "-DEXPECTED=duplicate key"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_compile_failure.cmake)
 endif()
-
-install(TARGETS tessera EXPORT TesseraTargets)
-install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(EXPORT TesseraTargets
-    FILE TesseraTargets.cmake
-    NAMESPACE tessera::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tessera)
-configure_package_config_file(
-    cmake/TesseraConfig.cmake.in
-    "${CMAKE_CURRENT_BINARY_DIR}/TesseraConfig.cmake"
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tessera)
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/TesseraConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion)
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/TesseraConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/TesseraConfigVersion.cmake"
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tessera)
