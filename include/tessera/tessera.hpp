@@ -35,38 +35,16 @@
 #define TESSERA_DETAIL_NOINLINE __attribute__((noinline))
 
 // ---------------------------------------------------------------------------
-// Exceptions
+// Hash primitives
 // ---------------------------------------------------------------------------
 
 namespace tessera {
 
-/// Thrown when a table cannot be built, for example because keys are duplicated.
-/// Derives from std::logic_error so standard handlers can catch it.
-class construction_error : public std::logic_error {
-public:
-    constexpr explicit construction_error(const char* message) : std::logic_error(message) {}
-};
+namespace detail {
 
-/// Thrown by operator[] when the requested key is absent.  Derives from
-/// std::out_of_range so standard handlers can catch it.
-class out_of_range : public std::out_of_range {
-public:
-    constexpr explicit out_of_range(const char* message) : std::out_of_range(message) {}
-};
-
-} // namespace tessera
-
-// ---------------------------------------------------------------------------
-// Hash primitives
-// ---------------------------------------------------------------------------
-
-// Hashing primitives: the 64-bit mixers, the portable 128-bit product, the
-// XXH64 construction used for long keys and the small-string-aware dispatch
-// that ordinary identifiers and phrases take.
-
-
-
-namespace tessera::detail {
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 
 // SplitMix64's finalizer.  It is a bijection on 64-bit values and has good
 // avalanche properties even for consecutive inputs.
@@ -78,7 +56,6 @@ constexpr std::uint64_t mix64(std::uint64_t x) noexcept {
     x ^= x >> 31;
     return x;
 }
-
 
 __extension__ using uint128_t = unsigned __int128;
 
@@ -357,24 +334,30 @@ TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t hash_bytes(std::string_view 
     }
     // One MUM, not two: the length rides in the top byte of the second
     // operand, which is otherwise a constant, so it still separates keys of
-    // different lengths without costing a multiply.  Measured on the ticker
-    // dataset, this is worth about 2 ns of an 8 ns miss lookup.
+    // different lengths without costing a multiply.
     return mum_pair(first ^ secret,
                     last ^ seed ^ (static_cast<std::uint64_t>(size) << 56));
 }
 
-} // namespace tessera::detail
+} // namespace detail
 
 // ---------------------------------------------------------------------------
-// Hash and equality policies
+// Exceptions and public policies
 // ---------------------------------------------------------------------------
 
-// Hash and equality policies, the query-safety concept, and the two lookup
-// helpers that sit between the policies and the table.
+/// Thrown when a table cannot be built, for example because keys are duplicated.
+/// Derives from std::logic_error so standard handlers can catch it.
+class construction_error : public std::logic_error {
+public:
+    constexpr explicit construction_error(const char* message) : std::logic_error(message) {}
+};
 
-
-
-namespace tessera {
+/// Thrown by operator[] when the requested key is absent.  Derives from
+/// std::out_of_range so standard handlers can catch it.
+class out_of_range : public std::out_of_range {
+public:
+    constexpr explicit out_of_range(const char* message) : std::out_of_range(message) {}
+};
 
 // Default hash protocol.  Strings use the small-string-aware 64-bit hash above,
 // which is already well mixed; integral and enum values are identity and are
@@ -462,6 +445,10 @@ concept safe_query =
     } &&
     (std::same_as<Key, std::remove_cvref_t<Query>> ||
      !(std::is_arithmetic_v<Key> || std::is_enum_v<Key>));
+
+// ---------------------------------------------------------------------------
+// Hash normalization and equality helpers
+// ---------------------------------------------------------------------------
 
 namespace detail {
 
@@ -567,32 +554,9 @@ constexpr std::uint64_t table_hash(const Query& query)
     }
 }
 
-} // namespace detail
-
-} // namespace tessera
-
 // ---------------------------------------------------------------------------
 // Layout and level metadata
 // ---------------------------------------------------------------------------
-
-// PHastR: a compile-time minimal perfect hash function with rotated layouts.
-//
-// The shape follows Vigna's PHastR (arXiv:2610.17833v4): keys are hashed into an
-// odd number of buckets, every bucket has an 8-bit seed, and a seed selects
-// one of four layouts plus a rotation.  All rotations of a layout are tested
-// in parallel by a bit mask, so the solver never walks a seed range one seed at
-// a time.  A bucket that cannot be placed gets seed zero; its keys are bumped
-// to the next level.  The slots of the following levels are remapped to the
-// holes left by the first level.
-//
-// The implementation is self-contained: slices are powers of two up to 1024
-// slots, there are four layouts, seeds are 8 bits wide, and construction is the
-// single-threaded in-memory variant of the paper (which is what constexpr can
-// do).
-
-
-
-namespace tessera::detail {
 
 inline constexpr std::uint32_t phastr_layouts = 4;
 inline constexpr std::uint32_t phastr_log2_layouts = 2;
@@ -719,14 +683,14 @@ struct phastr_layout_buffer {
     // freeze keeps just the live prefixes, so they do not affect the runtime
     // object or bits per key.
     static constexpr std::size_t extra_seed_capacity =
-        N <= 4096 ? (N / 16 > 64 ? N / 16 : std::size_t{64})
-                  : (N / 32 + 512 > 1280 ? N / 32 + 512 : std::size_t{1280});
+        N <= 4096 ? std::max<std::size_t>(N / 16, 64)
+                  : std::max<std::size_t>(N / 32 + 512, 1280);
     // The last level can need more remapped slots than the first-level bump
     // rate suggests; N / 4 was too tight for dense 255-key tables, while N / 2
     // leaves room without materially changing the object size.
     static constexpr std::size_t remap_capacity =
-        N <= 4096 ? (N / 2 > 64 ? N / 2 : std::size_t{64})
-                  : (N / 16 + 512 > 5120 ? N / 16 + 512 : std::size_t{5120});
+        N <= 4096 ? std::max<std::size_t>(N / 2, 64)
+                  : std::max<std::size_t>(N / 16 + 512, 5120);
     // Builder-only counters live as locals in phastr_build instead of being
     // stored in every map object.
     using remap_id = phastr_index_type<N>;
@@ -783,6 +747,28 @@ consteval phastr_layout_state<N> phastr_freeze_layout(const phastr_layout_buffer
     return state;
 }
 
+// Follow a bumped key through the following levels.  Returns the remapped
+// level slot, or `miss` when no level accepts the hash.
+template <class Layout>
+constexpr std::uint32_t phastr_follow_levels(const Layout& layout, std::uint64_t h,
+                                             std::uint32_t miss) noexcept {
+    const std::uint32_t level_count = layout.level_count;
+    if (level_count == 0) return miss;
+    const std::uint64_t second = phastr_second_hash(h);
+    for (std::uint32_t i = 0; i < level_count; ++i) {
+        const phastr_level_params& p = layout.levels[i];
+        const std::uint64_t sig = phastr_level_signature(h, second, p.salt);
+        const wide_product product = multiply_wide(sig, p.geometry.buckets);
+        const std::uint8_t seed =
+            layout.extra_seeds[p.first_seed + static_cast<std::uint32_t>(product.high)];
+        if (seed != 0) {
+            return static_cast<std::uint32_t>(
+                layout.remap[p.offset + phastr_position(sig, product.low, seed, p.geometry)]);
+        }
+    }
+    return miss;
+}
+
 // Build-time helper: returns the slot index for h (or N).  It expects the
 // layout's remap in its construction form (level slot -> first-level hole);
 // phastr_build rewrites remap to declaration indices after mapping the slots,
@@ -798,23 +784,7 @@ constexpr std::uint32_t phastr_slot_for_hash(const phastr_layout_buffer<N>& layo
     const std::uint8_t first_seed =
         layout.first_seeds[static_cast<std::uint32_t>(first_product.high)];
     if (first_seed != 0) return phastr_position(h, first_product.low, first_seed, g);
-    const std::uint32_t level_count = layout.level_count;
-    // With no bumped keys, seed zero is already a final miss; avoid the
-    // second-hash mixing that would only feed an empty level loop.
-    if (level_count == 0) return static_cast<std::uint32_t>(N);
-    const std::uint64_t second = phastr_second_hash(h);
-    for (std::uint32_t i = 0; i < level_count; ++i) {
-        const phastr_level_params& p = layout.levels[i];
-        const std::uint64_t sig = phastr_level_signature(h, second, p.salt);
-        const wide_product product = multiply_wide(sig, p.geometry.buckets);
-        const std::uint8_t seed =
-            layout.extra_seeds[p.first_seed + static_cast<std::uint32_t>(product.high)];
-        if (seed != 0) {
-            return static_cast<std::uint32_t>(
-                layout.remap[p.offset + phastr_position(sig, product.low, seed, p.geometry)]);
-        }
-    }
-    return static_cast<std::uint32_t>(N);
+    return phastr_follow_levels(layout, h, static_cast<std::uint32_t>(N));
 }
 
 // Runtime lookup helper: returns the declaration index reached by a query
@@ -834,30 +804,12 @@ constexpr std::uint32_t phastr_lookup_source(const phastr_layout_state<N>& layou
         return static_cast<std::uint32_t>(
             sources[phastr_position(h, first_product.low, first_seed, g)]);
     }
-    const std::uint32_t level_count = layout.level_count;
-    if (level_count == 0) return static_cast<std::uint32_t>(N);
-    const std::uint64_t second = phastr_second_hash(h);
-    for (std::uint32_t i = 0; i < level_count; ++i) {
-        const phastr_level_params& p = layout.levels[i];
-        const std::uint64_t sig = phastr_level_signature(h, second, p.salt);
-        const wide_product product = multiply_wide(sig, p.geometry.buckets);
-        const std::uint8_t seed =
-            layout.extra_seeds[p.first_seed + static_cast<std::uint32_t>(product.high)];
-        if (seed != 0) {
-            return static_cast<std::uint32_t>(
-                layout.remap[p.offset + phastr_position(sig, product.low, seed, p.geometry)]);
-        }
-    }
-    return static_cast<std::uint32_t>(N);
+    return phastr_follow_levels(layout, h, static_cast<std::uint32_t>(N));
 }
-
-} // namespace tessera::detail
 
 // ---------------------------------------------------------------------------
 // Level placement
 // ---------------------------------------------------------------------------
-
-namespace tessera::detail {
 
 // Rounded base-2 logarithm with phastr_log2_fraction fractional bits, matching
 // the reference table's round(log2(d) * 2^24).  The 128-bit intermediate keeps
@@ -903,10 +855,6 @@ constexpr std::int64_t phastr_priority(std::uint32_t size, std::uint32_t bucket)
 // Single-level placement with workspace reused across levels and retry attempts.
 template <std::size_t N>
 class phastr_level_builder {
-    using u8 = std::uint8_t;
-    using u32 = std::uint32_t;
-    using u64 = std::uint64_t;
-
     // The workspace members are initialized by build() before being read:
     // counts/starts/cursor/members/order are fully written for the buckets and
     // keys in use, used_plain/used_rows are cleared explicitly, the log2 table
@@ -1293,13 +1241,9 @@ public:
     }
 };
 
-} // namespace tessera::detail
-
 // ---------------------------------------------------------------------------
 // Constant-evaluation solver
 // ---------------------------------------------------------------------------
-
-namespace tessera::detail {
 
 template <std::size_t N>
 struct phastr_solution {
@@ -1347,9 +1291,6 @@ consteval phastr_solution<N> phastr_build(KeyAt key_at) {
         return phastr_solution<N>{};
     } else {
         static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
-        using u8 = std::uint8_t;
-        using u32 = std::uint32_t;
-        using u64 = std::uint64_t;
         constexpr std::size_t W = N;
         phastr_layout_buffer<N> layout;
         phastr_solution<N> solution;
@@ -1495,22 +1436,22 @@ consteval phastr_solution<N> phastr_build(KeyAt key_at) {
     }
 }
 
-} // namespace tessera::detail
-
 // ---------------------------------------------------------------------------
-// Public map API
+// Public helper
 // ---------------------------------------------------------------------------
 
-namespace tessera {
-
-namespace detail {
 // Copy a C array of entries without requiring a default constructor.
 template <class Key, class Value, std::size_t N, std::size_t... I>
 constexpr std::array<std::pair<Key, Value>, N>
 copy_items(const std::pair<Key, Value>* items, std::index_sequence<I...>) {
     return std::array<std::pair<Key, Value>, N>{items[I]...};
 }
+
 } // namespace detail
+
+// ---------------------------------------------------------------------------
+// Public map API
+// ---------------------------------------------------------------------------
 
 /// A compile-time, read-only PHastR minimal-perfect-hash map.
 ///
@@ -1575,17 +1516,21 @@ class phastr_map {
         noexcept(detail::nothrow_lookup<Key, Query, Hash, Equal>) {
         if constexpr (N == 0) {
             return N;
-        } else if constexpr (string_key && default_policy) {
-            // Normalize a transparent query once: conversion may be stateful,
-            // and the hash and equality steps must see the same view.
-            const std::string_view text = query;
-            const std::size_t source = source_for(text);
-            if (source == N) return N;
-            return detail::keys_equal<Key, Equal>(entries_[source].first, text) ? source : N;
         } else {
-            const std::size_t source = source_for(query);
-            if (source == N) return N;
-            return detail::keys_equal<Key, Equal>(entries_[source].first, query) ? source : N;
+            const auto verified_source = [this](const auto& key) constexpr -> std::size_t {
+                const std::size_t source = source_for(key);
+                return source != N && detail::keys_equal<Key, Equal>(entries_[source].first, key)
+                           ? source
+                           : N;
+            };
+            if constexpr (string_key && default_policy) {
+                // Normalize a transparent query once: conversion may be stateful,
+                // and the hash and equality steps must see the same view.
+                const std::string_view text = query;
+                return verified_source(text);
+            } else {
+                return verified_source(query);
+            }
         }
     }
 
