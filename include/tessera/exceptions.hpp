@@ -12,7 +12,7 @@ public:
     constexpr explicit construction_error(const char* message) : std::logic_error(message) {}
 };
 
-/// Thrown by at() when the requested key is absent.  Derives from
+/// Thrown by operator[] when the requested key is absent.  Derives from
 /// std::out_of_range so standard handlers can catch it.
 class out_of_range : public std::out_of_range {
 public:

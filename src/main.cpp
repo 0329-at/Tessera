@@ -22,27 +22,17 @@ constexpr auto dense_values = tessera::make_map<int, int>({
 
 static_assert(http_methods.size() == 4);
 static_assert(http_methods.contains("POST"sv));
-static_assert(http_methods.at("PATCH"sv) == "partial update"sv);
+static_assert(http_methods["PATCH"sv] == "partial update"sv);
 static_assert(!http_methods.contains("CONNECT"sv));
-static_assert(rna_codes.at("AUG"sv) == 'M');
-static_assert(dense_values.value_assume_present(12) == 300);
-
-void show_report(std::string_view name, tessera::build_report report) {
-    std::print("{}: backend={}, keys={}, slots={}, metadata={}, attempts={}, selected_bytes={}\n",
-               name, tessera::backend_name(report.algorithm), report.key_count, report.slot_count,
-               report.metadata_bytes, report.search_attempts, report.selected_byte_count);
-}
+static_assert(rna_codes["AUG"sv] == 'M');
+static_assert(dense_values[12] == 300);
 
 int main() {
-    show_report("HTTP", http_methods.report());
-    show_report("RNA", rna_codes.report());
-    show_report("dense integers", dense_values.report());
-
     if (const auto found = http_methods.find("POST"sv); found != http_methods.end())
         std::print("{} -> {}\n", found->first, found->second);
     if (const auto found = rna_codes.find("AUG"sv); found != rna_codes.end())
         std::print("{} -> {}\n", found->first, found->second);
-    std::print("12 -> {} (known member: {})\n", dense_values.at(12),
+    std::print("12 -> {} (known member: {})\n", dense_values[12],
                dense_values.contains(12) ? "yes" : "no");
     std::print("CONNECT present: {}\n", http_methods.contains("CONNECT"sv) ? "yes" : "no");
 }

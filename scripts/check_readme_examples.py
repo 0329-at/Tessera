@@ -53,6 +53,7 @@ def main() -> int:
                 [
                     args.compiler,
                     "-std=c++26",
+                    "-freflection",
                     "-O2",
                     "-Wall",
                     "-Wextra",

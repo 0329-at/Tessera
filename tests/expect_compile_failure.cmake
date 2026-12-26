@@ -1,5 +1,5 @@
 execute_process(
-    COMMAND "${COMPILER}" -std=c++26 -I${INCLUDE_DIR} -fsyntax-only "${SOURCE}"
+    COMMAND "${COMPILER}" -std=c++26 -freflection -I${INCLUDE_DIR} -fsyntax-only "${SOURCE}"
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors)
 if(result EQUAL 0)
     message(FATAL_ERROR "Expected compilation to reject ${SOURCE}")

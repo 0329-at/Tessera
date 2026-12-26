@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -41,25 +42,29 @@ struct default_hash {
 };
 
 template <class T>
-    requires std::integral<T>
+    requires (std::integral<T> && sizeof(T) <= sizeof(std::uint64_t))
 struct default_hash<T> {
     // Integer hashing returns the raw value; the table's finalizer supplies
     // the full-width mixing step.
     static constexpr bool is_avalanching = false;
     constexpr std::uint64_t operator()(T value) const noexcept {
-        static_assert(sizeof(T) <= sizeof(std::uint64_t));
         return static_cast<std::uint64_t>(value);
     }
 };
 
 template <class E>
-    requires std::is_enum_v<E>
+    requires (std::is_enum_v<E> && sizeof(E) <= sizeof(std::uint64_t))
 struct default_hash<E> {
     static constexpr bool is_avalanching = false;
     constexpr std::uint64_t operator()(E value) const noexcept {
         return default_hash<std::underlying_type_t<E>>{}(static_cast<std::underlying_type_t<E>>(value));
     }
 };
+
+// Wider numeric keys have no usable default hash.
+template <class T>
+    requires ((std::integral<T> || std::is_enum_v<T>) && sizeof(T) > sizeof(std::uint64_t))
+struct default_hash<T> {};
 
 // Marked as already avalanching: hash_bytes is well mixed and becomes the
 // table signature directly.
@@ -85,8 +90,9 @@ struct default_hash<std::string> {
 // arithmetic and enum keys accept no other type (an implicit widening or
 // narrowing conversion would hash one value and compare another), while
 // non-arithmetic keys may accept any Query that Hash and KeyEqual can handle.
-// A std::string / std::string_view key can always be queried with any type
-// convertible to std::string_view (literals, const char*, std::string, ...).
+// With the default policy, a std::string_view key accepts any query convertible
+// to std::string_view; a std::string key accepts string literals, const char*,
+// std::string_view, and std::string.
 // Nothrow is a property of a particular Query (used for conditional noexcept),
 // not a requirement for accepting it.
 template <class Key, class Query, class Hash = default_hash<Key>,
@@ -121,18 +127,23 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool keys_equal(const Key& key, const Quer
     constexpr bool fast_string =
         std::same_as<KeyEqual, std::equal_to<>> &&
         (std::same_as<Key, std::string_view> || std::same_as<Key, std::string>) &&
-        std::convertible_to<const Query&, std::string_view>;
+        std::convertible_to<const Query&, std::string_view> &&
+        // A throwing conversion must go through KeyEqual unchanged rather
+        // than break the noexcept promise of this fast path.
+        std::is_nothrow_convertible_v<const Query&, std::string_view>;
     if constexpr (fast_string) {
         const std::string_view lhs = key;
         const std::string_view rhs = query;
         const std::size_t size = lhs.size();
         if (size != rhs.size()) return false;
         if (size > 16) {
-            // Inline 64-bit block comparison: a std::memcmp call costs more
-            // than these loads for ordinary keys, and this stays constexpr
-            // without a constant-evaluation fallback.  The first and last
-            // sixteen bytes cover every byte up to 32; for longer keys the
-            // interior is walked in eight-byte blocks.
+            // Inline 64-bit block comparison covers the first and last 16
+            // bytes without a call; for keys up to 32 bytes that is all of
+            // them.  For 33..60 bytes the interior is only 1..28 bytes and the
+            // memcmp call costs more than a few inline loads, so it stays
+            // inline as well.  Longer keys use the vectorized memcmp for the
+            // interior at run time, and the inline loop during constant
+            // evaluation.
             if (load_le64(lhs, 0) != load_le64(rhs, 0) ||
                 load_le64(lhs, 8) != load_le64(rhs, 8))
                 return false;
@@ -140,6 +151,8 @@ TESSERA_DETAIL_FORCE_INLINE constexpr bool keys_equal(const Key& key, const Quer
                 load_le64(lhs, size - 8) != load_le64(rhs, size - 8))
                 return false;
             if (size <= 32) return true;
+            if (!std::is_constant_evaluated() && size > 60)
+                return std::memcmp(lhs.data() + 16, rhs.data() + 16, size - 32) == 0;
             std::size_t offset = 16;
             for (; offset + 8 <= size - 16; offset += 8)
                 if (load_le64(lhs, offset) != load_le64(rhs, offset)) return false;

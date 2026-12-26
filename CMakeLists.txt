@@ -6,6 +6,8 @@ add_library(tessera::tessera ALIAS tessera)
 target_include_directories(tessera INTERFACE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 target_compile_features(tessera INTERFACE cxx_std_26)
+# std::define_static_array in <meta> is still behind GCC's reflection flag.
+target_compile_options(tessera INTERFACE -freflection)
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     message(WARNING "Tessera currently supports GCC only; other compilers are not tested")
@@ -38,13 +40,13 @@ if(TESSERA_BUILD_TESTS)
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
     FetchContent_MakeAvailable(googletest)
     add_executable(tessera_tests
-        tests/tessera_tests.cpp
+        tests/test_main.cpp
         tests/hash_verification_test.cpp
-        tests/refactor_tests.cpp
-        tests/adaptive_tests.cpp
-        tests/resource_tests.cpp)
-    # The suite supplies its own main: the xmake gtest package ships gtest/gmock
-    # but not the separate gtest_main archive.
+        tests/phastr_map_tests.cpp
+        tests/phastr_edges_tests.cpp
+        tests/phastr_resource_tests.cpp
+        tests/phastr_multilevel_tests.cpp)
+    # The suite supplies its own main so both build systems use the same entry.
     target_link_libraries(tessera_tests PRIVATE tessera::tessera GTest::gtest)
     set_target_properties(tessera_tests PROPERTIES
         CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -52,18 +54,11 @@ if(TESSERA_BUILD_TESTS)
     # This test translation unit instantiates several large compile-time tables.
     target_compile_options(tessera_tests PRIVATE -fconstexpr-ops-limit=1000000000)
     add_test(NAME tessera_tests COMMAND tessera_tests)
-    foreach(case IN ITEMS duplicate budget)
-        if(case STREQUAL "duplicate")
-            set(expected "duplicate key")
-        else()
-            set(expected "exceeds max_table_bytes")
-        endif()
-        add_test(NAME reject_${case}
-            COMMAND ${CMAKE_COMMAND}
-                -DCOMPILER=${CMAKE_CXX_COMPILER}
-                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
-                -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/compile_fail_${case}.cpp
-                "-DEXPECTED=${expected}"
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_compile_failure.cmake)
-    endforeach()
+    add_test(NAME reject_duplicate
+        COMMAND ${CMAKE_COMMAND}
+            -DCOMPILER=${CMAKE_CXX_COMPILER}
+            -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+            -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/compile_fail_duplicate.cpp
+            "-DEXPECTED=duplicate key"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_compile_failure.cmake)
 endif()

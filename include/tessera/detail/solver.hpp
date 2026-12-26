@@ -14,14 +14,14 @@ namespace tessera::detail {
 
 template <std::size_t N>
 struct phastr_solution {
-    phastr_layout_state<N> layout{};
-    std::array<std::uint32_t, N> slot_sources{};
-    std::size_t attempts = 0;
+    phastr_layout_state<N> layout;
+    // Filled by the final slot-mapping pass; not zeroed up front because the
+    // solver writes all N entries before returning.
+    std::array<std::uint32_t, N> slot_sources;
 };
 
 template <class Key, class KeyEqual, std::size_t N, class KeyAt>
-constexpr void phastr_require_distinct_hashes(const std::array<std::uint64_t, N>& hashes,
-                                               KeyAt key_at) {
+constexpr void phastr_require_distinct_hashes(const std::uint64_t* hashes, KeyAt key_at) {
     // Linear probing over indices into hashes.  A small open-addressed table is
     // simpler than a sort and runs in expected O(N) steps in constexpr.
     constexpr std::size_t table_capacity = []() constexpr {
@@ -29,10 +29,12 @@ constexpr void phastr_require_distinct_hashes(const std::array<std::uint64_t, N>
         while (c < 2 * N) c <<= 1;
         return c;
     }();
-    std::array<std::uint32_t, table_capacity> slots{};
+    std::uint32_t slots[table_capacity] = {};
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t h = hashes[i];
-        std::size_t p = static_cast<std::size_t>(mix64(h)) & (table_capacity - 1);
+        // h is already a well-mixed PHastR signature (table_hash applies the
+        // finalizer when needed), so no extra mix64 is required for probing.
+        std::size_t p = static_cast<std::size_t>(h ^ (h >> 32)) & (table_capacity - 1);
         for (;;) {
             const std::uint32_t at = slots[p];
             if (at == 0) {
@@ -51,80 +53,90 @@ constexpr void phastr_require_distinct_hashes(const std::array<std::uint64_t, N>
 }
 
 template <class Key, class Hash, class KeyEqual, std::size_t N, class KeyAt>
-constexpr phastr_solution<N> phastr_build(
-    KeyAt key_at, std::size_t attempt_budget = phastr_last_level_attempts) {
-    phastr_solution<N> solution{};
-    phastr_layout_state<N>& layout = solution.layout;
+consteval phastr_solution<N> phastr_build(KeyAt key_at) {
     if constexpr (N == 0) {
-        return solution;
+        return phastr_solution<N>{};
     } else {
         static_assert(N < (std::numeric_limits<std::uint32_t>::max)());
         using u8 = std::uint8_t;
         using u32 = std::uint32_t;
         using u64 = std::uint64_t;
+        constexpr std::size_t W = N;
+        phastr_layout_buffer<N> layout;
+        phastr_solution<N> solution;
 
-        std::array<u64, N> first_hash{};
+        // Every element of these workspaces is written before it is read;
+        // leaving them default-initialized avoids zeroing O(N) storage during
+        // constant evaluation.  Raw arrays avoid the per-element call overhead
+        // std::array::operator[] carries inside the constexpr interpreter.
+        u64 first_hash[W];
         for (std::size_t i = 0; i < N; ++i)
             first_hash[i] = table_hash<Hash, Key>(key_at(i));
 
         phastr_require_distinct_hashes<Key, KeyEqual, N>(first_hash, key_at);
 
         const phastr_geometry first_geometry = phastr_make_geometry(N, N, false);
-        layout.first_geometry = first_geometry;
 
         // Workspace shared by the level orchestration.
-        std::array<u64, N> sig{};
-        std::array<u32, N> holes{};
-        std::array<u32, N> cur_keys{};
-        std::array<u32, N> next_keys{};
-        phastr_level_builder<N> level_builder{};
+        u64 sig[W];
+        u64 second_hash[W];
+        u32 holes[W];
+        u32 cur_keys[W];
+        u32 next_keys[W];
+        u32* const slot_sources = solution.slot_sources.data();
+        phastr_level_builder<N> level_builder;
 
         // ---- First level -------------------------------------------------
         // With allow_bump = true an unplaceable bucket is skipped and the call
         // always succeeds; its keys are collected as the bumped set below.
-        (void)level_builder.build(static_cast<u32>(N), first_hash.data(), first_geometry, true,
-                                  layout.first_seeds.data());
+        (void)level_builder.build(static_cast<u32>(N), first_hash, first_geometry, true,
+                                  layout.first_seeds);
 
         u32 hole_count = 0;
+        const u64* used = level_builder.used_slots();
         for (u32 p = 0; p < static_cast<u32>(N); ++p)
-            if (((level_builder.used_slots()[p >> 6] >> (p & 63)) & 1) == 0)
-                holes[hole_count++] = p;
+            if (((used[p >> 6] >> (p & 63)) & 1) == 0) holes[hole_count++] = p;
 
-        u32 k = 0;
-        for (u32 i = 0; i < static_cast<u32>(N); ++i)
-            if (layout.first_seeds[phastr_bucket(first_hash[i], first_geometry.buckets)] == 0)
-                cur_keys[k++] = i;
-        if (k != hole_count)
-            throw construction_error{"tessera: PHastR lost track of the bumped keys"};
+        // The builder already knows the bucket of every key, so collecting
+        // bumped keys needs no extra pass over the hash table.
+        u32 k = level_builder.collect_bumped(first_geometry, layout.first_seeds, cur_keys);
+        for (u32 j = 0; j < k; ++j) {
+            const u32 index = cur_keys[j];
+            // The second hash is level-independent; compute it once per
+            // bumped key instead of once per level/retry attempt.
+            second_hash[index] = phastr_second_hash(first_hash[index]);
+        }
 
         u32 level_index = 1;
         u32 hole_cursor = 0;
         u32 last_hole = 0;
+        // Construction-only counters; keeping them out of phastr_layout_state
+        // shrinks every map object and leaves only lookup data behind.
+        u32 extra_seed_used = 0;
+        u32 remap_size = 0;
 
         auto fill_level_sigs = [&](u32 count, u64 salt) {
             for (u32 j = 0; j < count; ++j) {
-                const u64 h = first_hash[cur_keys[j]];
-                sig[j] = phastr_level_signature(h, phastr_second_hash(h), salt);
+                const u32 index = cur_keys[j];
+                sig[j] = phastr_level_signature(first_hash[index], second_hash[index], salt);
             }
         };
 
         // Record a solved level, append its seeds to the following-level store
         // and write its slot remap into the holes left by the first level.
+        using remap_id = typename phastr_layout_state<N>::remap_id;
+        remap_id* const remap = layout.remap;
         auto record_level = [&](const phastr_geometry& g, u64 salt) {
             phastr_level_params& params = layout.levels[layout.level_count];
             params.geometry = g;
-            params.offset = layout.remap_size;
-            params.first_seed = layout.extra_seed_used;
+            params.offset = remap_size;
+            params.first_seed = extra_seed_used;
             params.salt = salt;
-            layout.extra_seed_used += g.buckets;
+            extra_seed_used += g.buckets;
             ++layout.level_count;
             for (u32 p = 0; p < g.slots(); ++p) {
-                if ((level_builder.used_slots()[p >> 6] >> (p & 63)) & 1) {
-                    if (hole_cursor >= hole_count)
-                        throw construction_error{"tessera: PHastR remap ran out of holes"};
-                    last_hole = holes[hole_cursor++];
-                }
-                layout.remap[layout.remap_size++] = last_hole;
+                if ((used[p >> 6] >> (p & 63)) & 1) last_hole = holes[hole_cursor++];
+                remap[remap_size++] = static_cast<remap_id>(last_hole);
             }
         };
 
@@ -134,26 +146,18 @@ constexpr phastr_solution<N> phastr_build(
 
             if (k > phastr_last_level_threshold) {
                 const u64 salt = phastr_level_salt(level_index, 0);
-                fill_level_sigs(k, salt);
                 const phastr_geometry g = phastr_make_geometry(k, k, false);
-                if (layout.extra_seed_used + g.buckets > layout.extra_seed_capacity ||
-                    layout.remap_size + g.slots() > layout.remap_capacity ||
-                    layout.extra_seed_used + g.buckets < layout.extra_seed_used ||
-                    layout.remap_size + g.slots() < layout.remap_size)
-                    throw construction_error{
-                        "tessera: PHastR metadata capacity exceeded; raise the level capacities"};
+                if (g.buckets > layout.extra_seed_capacity - extra_seed_used ||
+                    g.slots() > layout.remap_capacity - remap_size)
+                    throw construction_error{"tessera: PHastR metadata capacity exceeded"};
+                fill_level_sigs(k, salt);
 
-                u8* seeds_ptr = layout.extra_seeds.data() + layout.extra_seed_used;
-                (void)level_builder.build(k, sig.data(), g, true, seeds_ptr);
+                u8* seeds_ptr = layout.extra_seeds + extra_seed_used;
+                (void)level_builder.build(k, sig, g, true, seeds_ptr);
                 record_level(g, salt);
 
-                u32 next_count = 0;
-                for (u32 j = 0; j < k; ++j)
-                    if (seeds_ptr[phastr_bucket(sig[j], g.buckets)] == 0)
-                        next_keys[next_count++] = cur_keys[j];
-                if (next_count == k)
-                    throw construction_error{
-                        "tessera: PHastR made no progress; the bucket size is too large for the slice"};
+                const u32 next_count = level_builder.collect_bumped(g, seeds_ptr, next_keys);
+                for (u32 i = 0; i < next_count; ++i) next_keys[i] = cur_keys[next_keys[i]];
                 for (u32 i = 0; i < next_count; ++i) cur_keys[i] = next_keys[i];
                 k = next_count;
                 ++level_index;
@@ -161,21 +165,19 @@ constexpr phastr_solution<N> phastr_build(
                 bool built = false;
                 phastr_geometry g{};
                 u64 salt = 0;
-                for (u32 attempt = 0; solution.attempts < attempt_budget; ++attempt) {
-                    ++solution.attempts;
+                for (u32 attempt = 0; attempt < phastr_last_level_attempts; ++attempt) {
                     const u32 m = k + k / 4 + 16 + (attempt / 8) * (k / 8 + 8);
                     g = phastr_make_geometry(k, m, true);
                     // Check the remap capacity before building: the last level's
                     // output range m is larger than k and grows with each retry,
                     // while the occupancy bitmap is tightly sized from N.
-                    if (layout.extra_seed_used + g.buckets > layout.extra_seed_capacity ||
-                        layout.remap_size + g.slots() > layout.remap_capacity)
-                        throw construction_error{
-                            "tessera: PHastR metadata capacity exceeded; raise the level capacities"};
+                    if (g.buckets > layout.extra_seed_capacity - extra_seed_used ||
+                        g.slots() > layout.remap_capacity - remap_size)
+                        throw construction_error{"tessera: PHastR metadata capacity exceeded"};
                     salt = phastr_level_salt(level_index, attempt);
                     fill_level_sigs(k, salt);
-                    u8* seeds_ptr = layout.extra_seeds.data() + layout.extra_seed_used;
-                    if (level_builder.build(k, sig.data(), g, false, seeds_ptr)) {
+                    u8* seeds_ptr = layout.extra_seeds + extra_seed_used;
+                    if (level_builder.build(k, sig, g, false, seeds_ptr)) {
                         built = true;
                         break;
                     }
@@ -189,17 +191,17 @@ constexpr phastr_solution<N> phastr_build(
             }
         }
 
-        if (hole_cursor != hole_count)
-            throw construction_error{"tessera: PHastR left some holes unremapped"};
-
-        std::array<u8, N> seen{};
-        for (std::size_t i = 0; i < N; ++i) {
-            const u32 slot = phastr_slot_for_hash(layout, first_hash[i]);
-            if (slot >= N || seen[slot] != 0)
-                throw construction_error{"tessera: PHastR produced a non-perfect layout"};
-            seen[slot] = 1;
-            solution.slot_sources[slot] = static_cast<u32>(i);
-        }
+        // Map each declaration index to the first-level slot that owns it.
+        for (std::size_t i = 0; i < N; ++i)
+            slot_sources[phastr_slot_for_hash(layout, first_hash[i])] = static_cast<u32>(i);
+        // Rewrite remap entries from first-level slot indices to declaration
+        // indices during constant evaluation.  Runtime bumped lookups can then
+        // index entries directly through the remap without the extra sources
+        // indirection.
+        for (u32 p = 0; p < remap_size; ++p)
+            remap[p] = static_cast<remap_id>(slot_sources[remap[p]]);
+        // Promote only the live prefixes to exact-size static arrays.
+        solution.layout = phastr_freeze_layout<N>(layout, extra_seed_used, remap_size);
         return solution;
     }
 }

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 
 namespace tessera::detail {
 
@@ -61,6 +62,16 @@ constexpr std::uint64_t xxh_prime4 = 0x85ebca77c2b2ae63ULL;
 constexpr std::uint64_t xxh_prime5 = 0x27d4eb2f165667c5ULL;
 
 constexpr std::uint64_t load_le64(std::string_view text, std::size_t offset) noexcept {
+    if (std::is_constant_evaluated()) {
+        return static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset])) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 1])) << 8) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 2])) << 16) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 3])) << 24) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 4])) << 32) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 5])) << 40) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 6])) << 48) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 7])) << 56);
+    }
     std::array<unsigned char, 8> bytes{};
     for (std::size_t i = 0; i < 8; ++i) {
         bytes[i] = static_cast<unsigned char>(text[offset + i]);
@@ -74,6 +85,12 @@ constexpr std::uint64_t load_le64(std::string_view text, std::size_t offset) noe
 }
 
 constexpr std::uint64_t load_le32(std::string_view text, std::size_t offset) noexcept {
+    if (std::is_constant_evaluated()) {
+        return static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset])) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 1])) << 8) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 2])) << 16) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 3])) << 24);
+    }
     std::array<unsigned char, 4> bytes{};
     for (std::size_t i = 0; i < 4; ++i) {
         bytes[i] = static_cast<unsigned char>(text[offset + i]);
@@ -87,6 +104,10 @@ constexpr std::uint64_t load_le32(std::string_view text, std::size_t offset) noe
 }
 
 constexpr std::uint64_t load_le16(std::string_view text, std::size_t offset) noexcept {
+    if (std::is_constant_evaluated()) {
+        return static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset])) |
+               (static_cast<std::uint64_t>(static_cast<unsigned char>(text[offset + 1])) << 8);
+    }
     std::array<unsigned char, 2> bytes{};
     for (std::size_t i = 0; i < 2; ++i) {
         bytes[i] = static_cast<unsigned char>(text[offset + i]);
@@ -139,22 +160,22 @@ inline constexpr std::array<std::uint64_t, 36> medium_secrets{
     0x5a6eca2b6bb2e535ULL, 0x1f9e1d7b2e743d95ULL, 0x9cbf47ad7dff5bafULL,
     0x71dfebbc1e4fc569ULL, 0xe993718f563c8ee9ULL, 0x0fdcf6e4cd55de75ULL,
     0xed72f9e7f4eac3c3ULL, 0x3539feff33e9d70fULL, 0x8b87dfcb9eb4eb5dULL,
-    0x4fdc3f79b3ce3a1fULL, 0xb6defaf087e47eedULL, 0x7ddedba975e9e863ULL,
-};
+    0x4fdc3f79b3ce3a1fULL, 0xb6defaf087e47eedULL, 0x7ddedba975e9e863ULL};
+inline constexpr const std::uint64_t* medium_secrets_data = medium_secrets.data();
 
 // One 16-byte block of a medium key.  Kept force-inlined: written as a local
 // lambda, GCC outlined it and turned every interior block into a call.
 TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t medium_block(std::string_view text,
                                                                  std::size_t offset,
                                                                  std::size_t secret_index) noexcept {
-    return mum_pair(load_le64(text, offset) ^ medium_secrets[secret_index],
-                    load_le64(text, offset + 8) ^ medium_secrets[secret_index + 1]);
+    return mum_pair(load_le64(text, offset) ^ medium_secrets_data[secret_index],
+                    load_le64(text, offset + 8) ^ medium_secrets_data[secret_index + 1]);
 }
 
 TESSERA_DETAIL_FORCE_INLINE constexpr std::uint64_t medium_finalize(std::uint64_t folded,
                                                                    std::size_t size) noexcept {
-    return mum_pair(folded ^ (medium_secrets[1] ^ static_cast<std::uint64_t>(size)),
-                    medium_secrets[0] ^ std::uint64_t{0x9e3779b97f4a7c15});
+    return mum_pair(folded ^ (medium_secrets_data[1] ^ static_cast<std::uint64_t>(size)),
+                    medium_secrets_data[0] ^ std::uint64_t{0x9e3779b97f4a7c15});
 }
 
 // Two blocks cover every byte of a 17..32-byte key.  This tier is inlined into

@@ -385,6 +385,29 @@ TEST(HashVerification, KeysEqualMatchesStringViewEqualityOnCompleteSmallAlphabet
     EXPECT_EQ(mismatches, 0u);
 }
 
+TEST(HashVerification, KeysEqualCoversEveryByteForSmallInteriorLengths) {
+    // Lengths 33..60 use the inline overlapping-load path at run time; 61..64
+    // crosses to the memcmp path.  Every position must still be compared.
+    for (std::size_t length = 33; length <= 64; ++length) {
+        std::string base(length, '\0');
+        for (std::size_t i = 0; i < length; ++i)
+            base[i] = static_cast<char>(splitmix64(0x9a7e1ULL + i * 131 + length) & 0xFF);
+        const std::string_view base_view{base};
+        ASSERT_TRUE(keys_equal(base_view, base));
+        ASSERT_TRUE(keys_equal(base, base_view));
+        for (std::size_t position = 0; position < length; ++position) {
+            std::string changed{base};
+            changed[position] =
+                static_cast<char>(static_cast<unsigned char>(changed[position]) ^ 0x40U);
+            const std::string_view changed_view{changed};
+            EXPECT_FALSE(keys_equal(base_view, changed_view)) << length << ':' << position;
+            EXPECT_FALSE(keys_equal(base, changed)) << length << ':' << position;
+            EXPECT_FALSE(keys_equal(changed, base_view)) << length << ':' << position;
+            EXPECT_FALSE(keys_equal(base_view, changed)) << length << ':' << position;
+        }
+    }
+}
+
 TEST(HashVerification, KeysEqualBoundaryLengthsDifferAtFirstMiddleAndLastByte) {
     for (std::size_t length : {15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129,
                                143, 144, 145, 255, 256, 287, 288, 289, 320}) {

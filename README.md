@@ -5,28 +5,11 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Tessera is a header-only C++26 **compile-time read-only map** with no runtime dependencies, for a fixed key set. `make_map` chooses the backend and layout during constant evaluation; runtime performs lookups only.
-
-## Philosophy
-
-With a known key set, much of the work need not wait for runtime. `make_map` is a `consteval` function: the compiler rejects duplicate keys, chooses among `direct`, string-feature search, seed search, and PHastR, and determines the slot layout. Runtime only locates and verifies entries. This trades compilation time and compiler memory for a shorter query path. `build_options` caps construction work; these are not hard compiler-resource limits—see [adjusting compile-time budgets](#adjusting-compile-time-budgets).
-
-## Compile-time algorithms
-
-The builder first detects duplicate keys. Under the default policies it chooses a dedicated path from the key type and compile-time budgets; custom policies and other multi-key configurations use the `phastr` fallback.
-
-| Path | Compile-time work |
-| --- | --- |
-| `direct` | Compute the range and span of an integer or enum key set. If compact enough, address by offset; an ordered contiguous range can use the declaration index directly without a slot table. |
-| `selected_bytes` | For default-policy strings with `N <= 256`: sort and group by current features, score byte positions with a counting histogram, and choose up to seven; combine them with length and search for slots. |
-| `perfect_hash` | Try seeds for key signatures, mix them, and map to a power-of-two slot count; adopt a collision-free candidate. |
-| `phastr` | Fallback: use 8-bit seeds, rotated layouts, and bucket placement; bump unplaceable keys to later levels and remap. |
-
-These searches are driven by `consteval`; candidate enumeration does not run at runtime. `report()` gives the chosen backend, logical slot count, metadata size, and counters for seed search, feature scoring, and fallback attempts. [Build budgets](#adjusting-compile-time-budgets) limit some of this work.
+Tessera is a C++26 compile-time, read-only hash map. When the key set is known at compile time, `make_map` builds a PHastR minimal perfect hash table during constant evaluation. A runtime lookup performs one hash, a constant number of memory accesses, and one full key check; the table is immutable after construction, never allocates, never resizes, and has no probe loop.
 
 ## Quick start
 
-Requires C++26 and GCC 16.2. Add the `include` directory to the compiler search path. Examples use `std::print`, which requires linking `stdc++exp` with GCC 16.
+Requires C++26, GCC 16.2, and GCC's `-freflection` option (propagated automatically by the CMake and xmake targets; `std::define_static_array` in `<meta>` is still gated behind it). Add `include` to the include path and link the CMake target `tessera::tessera`, or use the repository's xmake build. The examples use `std::print`, which needs `-lstdc++exp` with GCC 16.
 
 ```cpp
 #include <tessera/tessera.hpp>
@@ -41,9 +24,8 @@ constexpr auto methods = tessera::make_map<std::string_view, std::string_view>({
 });
 
 static_assert(methods.size() == 3);
-static_assert(methods.at("POST") == "create");
+static_assert(methods["POST"] == "create");
 static_assert(!methods.contains("DELETE"));
-static_assert(methods.verify());
 
 int main() {
   for (const auto& [method, action] : methods) {
@@ -57,48 +39,76 @@ int main() {
 }
 ```
 
+Compile and run:
+
 ```bash
-g++ -std=c++26 -O2 -Iinclude example.cpp -lstdc++exp -o example
+g++ -std=c++26 -freflection -O2 -Iinclude example.cpp -lstdc++exp -o example
 ./example
 ```
 
-`find` returns a const iterator, equal to `end()` on a miss. `static_assert(methods.verify())` checks during constant evaluation that every member key locates its own entry. Structured bindings unpack entries into named keys and values.
+API conventions:
 
-## Build from an array
+- `find(query)` returns a read-only iterator that equals `end()` on a miss.
+- `make_map` returns `phastr_map<Key, Value, N, Hash, Equal>`. It accepts a `std::array` or a built-in array; an empty map is `make_map<Key, Value>()`. Custom policies passed to the array overloads follow `Key, Value, N, Hash, Equal`.
+- `operator[](query)` returns a read-only reference to the value and throws `tessera::out_of_range` on a miss; it never inserts.
+- `begin()`/`end()` iterate in declaration order; the map is read-only and has no insert or erase.
 
-A `std::array<std::pair<Key, Value>, N>` can be passed directly to the factory; use `make_map<Key, Value>()` for an empty map.
+## Implementation
 
-```cpp
-#include <tessera/tessera.hpp>
+### Files
 
-#include <array>
-#include <print>
-#include <string_view>
-#include <utility>
+| File | Responsibility |
+| --- | --- |
+| `include/tessera/phastr_map.hpp` | Public `phastr_map`, `make_map`, lookup and iteration API; `build()` moves the solved data into the map |
+| `include/tessera/detail/hash.hpp` | 64-bit hash primitives: 128-bit multiply and MUM, single-MUM short strings, folded medium blocks, XXH64 for long keys |
+| `include/tessera/detail/policy.hpp` | `default_hash`, query concept `safe_query`, string comparison fast path, hash normalization |
+| `include/tessera/detail/layout.hpp` | Level geometry, layout parameters, runtime layout state and the `phastr_lookup_source` lookup core |
+| `include/tessera/detail/placement.hpp` | Single-level construction: window scheduling, bit-parallel rotation search, cost evaluation and slot marking |
+| `include/tessera/detail/solver.hpp` | Constant-evaluation driver: collision checks, levels, last-level retries, remap rewrite and metadata freezing |
+| `include/tessera/exceptions.hpp` | `construction_error` and `out_of_range` |
 
-constexpr auto responses = std::to_array<std::pair<int, std::string_view>>({
-    {200, "OK"},
-    {404, "Not Found"},
-    {500, "Internal Error"},
-});
-constexpr auto status_text = tessera::make_map(responses);
+### Compile-time construction
 
-int main() {
-  constexpr auto status = 404;
-  if (const auto it = status_text.find(status); it != status_text.end()) {
-    const auto& [code, text] = *it;
-    std::println("{} {}", code, text);
-  }
-}
-```
+`make_map` is `consteval`; the whole table is built once during constant evaluation:
 
-## Real-world examples
+1. **Signatures and collision checks.** Each key is hashed to a 64-bit signature; hashers that do not declare `is_avalanching` go through one SplitMix64 finalizer. An open-addressed table then checks collisions: a repeated key reports `duplicate key`, while distinct keys sharing a 64-bit hash report `same 64-bit hash`; both throw `tessera::construction_error`.
+2. **First-level partition.** The bucket count is `round(N / 4.25) | 1` (odd), and `mulhi(h, buckets)` selects the bucket. Slice lengths are powers of two up to 1024, and the slice start is `mulhi(h, num_slices)`. The four 16-bit fields of `lo(h * buckets)` give the in-slice offsets for the four layouts. The first level has `N` slots; each following level has as many slots as keys it receives.
+3. **Sweep.** Buckets enter a sliding window of 256 buckets and are kept in size-indexed FIFO queues, prioritized by a size weight minus `1024 * bucket index`. For each bucket, used slots are stored as rows modulo the stride; shifting each key's ring word and OR-ing all of them yields the free rotations in the four layouts. With more than 32 free candidates only the first free rotation of each wrap-delimited interval is kept. Candidate cost is the base-2 logarithm of the product of slot distances from the bucket origin, summed from a 24-bit fixed-point log2 table. The cheapest feasible 8-bit seed wins (low 2 bits select the layout, high 6 bits the rotation); if no seed fits, the seed stays 0 and the bucket's keys are bumped to the next level.
+4. **Following levels and the last level.** Bumped keys are rehashed with a second hash and a per-level salt using the level signature `mum_pair(h ^ salt, h' ^ c)`. Slots occupied at following levels are mapped in order to the holes left by the first level, forming the remap. When at most 4096 keys remain, the last level does not bump: expected bucket size 3, output range `floor(5k/4) + 16`, a new salt on failure, the range growing every 8 attempts, for at most 1000 attempts.
+5. **Freezing and rewrite.** Each declaration index is mapped to its first-level slot, and every remap entry is rewritten to a declaration index so bumped runtime lookups index `entries_` directly. Only the live metadata prefix is frozen into exact-size static arrays with `std::define_static_array`; the first-level seeds and the `sources` table stay inline in the map object.
 
-The complete tables below use the repository's `src/datasets.hpp`; compile from the repository root with `-I.` and the quick-start command linking `stdc++exp`. The data is evaluated at compile time; runtime only queries.
+### Runtime lookup
 
-### Element atomic mass
+- **First-level hit:** hash → one `mulhi` for the bucket → read the first-level seed → select the layout and compute the slot → read `sources[slot]` → load `entries_[source]` → compare the full key. No loop, no probing, no function call.
+- **Bumped-key hit:** when the seed is 0, compute the second hash and read `extra_seeds` level by level; a matching level gives the declaration index directly through the remap. Each level costs one `mulhi` and one seed read.
+- **Miss:** if no level yields a nonzero seed, or the candidate entry's key differs, the lookup returns `end()`.
 
-Element symbol to standard atomic weight, 92 entries; unknown symbols miss.
+A map object holds `entries_[N]` followed by the inline `lookup_state`: the first-level seed array, the level count, three pointers to static following-level metadata, and `sources[N]`. The `sources` index type is 8 bits for `N <= 256`, 16 bits for `N <= 65536`, and 32 bits otherwise. Following-level seeds, level parameters and the remap live in static storage, not inline.
+
+### Hashing and query policies
+
+- `default_hash<Key>` covers integers and enums up to 64 bits, `std::string_view`, and `std::string`; wider numeric keys need a `default_hash` specialization or a custom `Hash`. A custom `Hash` must be default constructible and constexpr-invocable. It can declare its result already mixed with `static constexpr bool is_avalanching = true` or a nested `is_avalanching` type; the 64-bit result then becomes the signature directly.
+- String hashing: keys up to 16 bytes use one 128-bit multiply (MUM) covering every byte; 17–288 bytes fold independent 16-byte blocks and finish with one MUM; longer keys use XXH64. `std::string` and `std::string_view` hash equal contents identically.
+- Key comparison: the default `std::equal_to<>` compares strings with length-tiered inline block loads (inline for 33–60 bytes, `memcmp` on the interior for longer keys), still covering every byte; a custom `Equal` is always invoked as-is.
+- Query types: integer and enum keys only accept the exact key type, even with custom policies. The default string policy normalizes transparent queries to `std::string_view` once; with custom `Hash` / `Equal`, those two policies decide which query types are accepted.
+- Every non-empty map uses the same PHastR construction regardless of key type; an empty map skips the search.
+
+## Compile-time budget and limits
+
+When the keys are already part of the program, there is no need to rebuild the table on every run. The cost moves from runtime to compile time: bucket assignment, seed search, levels and remapping all happen during constant evaluation, and runtime lookups do no initialization, resizing, or allocation.
+
+- **`-fconstexpr-ops-limit`:** GCC 16.2 defaults to 33,554,432 constant-evaluation operations. Large tables can exceed it: for example, a table of 16,384 random 64-bit keys fails with `constexpr evaluation operation count exceeds limit of 33554432` under the default limit and compiles with `-fconstexpr-ops-limit=1000000000`. The repository's test target already passes that limit.
+- **Fixed metadata capacity:** the solver's working space is a fixed-size compile-time array, and freezing keeps only the live prefix. If a hash distribution departs badly from the mixing assumption and a following level exceeds the reserved seed or remap capacity, or the last level cannot finish within 1000 attempts, construction throws `tessera::construction_error`.
+- **Difference from the paper:** the paper allows distinct keys sharing a first-level 64-bit hash to be bumped and separated by the second hash at following levels. Tessera rejects such a collision up front (`two keys share the same 64-bit hash`), which keeps first-level signatures unique; duplicate keys are rejected at construction as well.
+- **Compiler extensions:** the source uses `unsigned __int128` for the 64×64→128-bit product, marked with `__extension__` to pass `-Wpedantic`. `std::define_static_array` needs `<meta>` and `-freflection`.
+
+## Examples
+
+The programs below use the full data in [`src/datasets.hpp`](src/datasets.hpp). Compile from the repository root with `-I.`; the rest of the command is the same as in Quick start.
+
+### Element atomic masses
+
+92 element symbols mapped to atomic masses. The program looks up Fe, Au, and the nonexistent Xx.
 
 ```cpp
 #include <tessera/tessera.hpp>
@@ -110,7 +120,6 @@ Element symbol to standard atomic weight, 92 entries; unknown symbols miss.
 
 constexpr auto atomic_mass = tessera::make_map(tessera_datasets::elements);
 static_assert(atomic_mass.size() == tessera_datasets::element_count);
-static_assert(atomic_mass.verify());
 
 int main() {
   for (const std::string_view symbol : {"Fe", "Au", "Xx"}) {
@@ -124,9 +133,9 @@ int main() {
 }
 ```
 
-### RNA codon translation
+### RNA codons
 
-Complete table of 64 RNA codons; `*` marks a stop. The program translates `AUGUUUUGGUAA` to `MFW`.
+64 codons mapped to amino acids, where `*` is a stop codon. `AUGUUUUGGUAA` translates to `MFW`.
 
 ```cpp
 #include <tessera/tessera.hpp>
@@ -165,9 +174,9 @@ int main() {
 }
 ```
 
-### Stock ticker lookup
+### Stock tickers
 
-135 stock ticker sample quotes, including varied key lengths and the dotted `BRK.B`. Prices are illustrative values from `src/datasets.hpp`, not live market data.
+135 ticker symbols, including `BRK.B` with its dot. Prices are illustrative values from the dataset, not live quotes.
 
 ```cpp
 #include <tessera/tessera.hpp>
@@ -193,71 +202,23 @@ int main() {
 }
 ```
 
-## Adjust compile-time budgets
-
-`adaptive_map` template arguments are `Key, Value, N, Hash, Equal, Options`. When passing custom `build_options`, use the array overload with its full template arguments.
-
-```cpp
-#include <tessera/tessera.hpp>
-
-#include <array>
-#include <functional>
-#include <print>
-#include <string_view>
-#include <utility>
-
-constexpr auto responses = std::to_array<std::pair<int, std::string_view>>({
-    {404, "Not Found"},
-    {429, "Too Many Requests"},
-    {500, "Internal Error"},
-});
-constexpr tessera::build_options options{
-    .search_budget = 4096,
-    .max_table_bytes = 16 * 1024,
-    .feature_search_budget = 100'000,
-    .phastr_attempt_budget = 256,
-};
-constexpr auto errors =
-    tessera::make_map<int, std::string_view, responses.size(), tessera::default_hash<int>,
-                      std::equal_to<>, options>(responses);
-
-static_assert(errors.verify());
-
-int main() {
-  const auto report = errors.report();
-  std::println("backend={} metadata={} feature_work={}", tessera::backend_name(report.algorithm),
-               report.metadata_bytes, report.feature_work);
-  for (const auto& [code, message] : errors) {
-    std::println("{} {}", code, message);
-  }
-}
-```
-
-| Option | Default | Limit |
-| --- | --- | --- |
-| `optimize` | `objective::lookup_latency` | Construction preference; also `table_size` |
-| `search_budget` | `100'000` | Seed candidates attempted |
-| `feature_search_budget` | `1'000'000` | Keys scanned for feature scoring, `N` per candidate position |
-| `phastr_attempt_budget` | `1000` | PHastR last-level placement attempts |
-| `max_table_bytes` | `65'536` | Persistent lookup state including reserved capacity; checked before search |
-
-Setting `feature_search_budget` or `search_budget` to `0` skips that search. `direct` can still succeed; other configurations may fall back to PHastR. The PHastR budget counts last-level attempts only. These budgets do not guarantee total compilation time or compiler memory; also set the compiler's constant-evaluation operation limit and external timeouts.
-
 ## API at a glance
 
-| Operation | Behavior |
+| Call | Result |
 | --- | --- |
-| `find(query)` | Returns `const_iterator`; `end()` on a miss |
-| `contains(query)` / `count(query)` | Membership check; hit count is `1` |
-| `at(query)` | Returns `const Value&`; throws `out_of_range` on a miss |
-| `value_assume_present(query)` | Returns a const value reference; caller guarantees the key exists, full equality check omitted |
-| `begin()` / `end()` | Read-only iteration in declaration order; `size()` and `empty()` report its size |
-| `verify()` | `consteval` validation |
-| `report()` | Backend, slot count, metadata size, and search counters |
+| `find(query)` | Returns a read-only iterator; `end()` when the key is missing |
+| `contains(query)` / `count(query)` | Whether the key exists; `count` returns `1` when present |
+| `operator[](query)` | Read-only value reference; throws `tessera::out_of_range` when missing. Never inserts |
+| `operator==(other)` | Mapping equality through the policies and `Value ==`, independent of declaration order |
+| `size()` / `empty()` / `begin()` / `end()` / `cbegin()` / `cend()` | Element count, emptiness, and read-only iteration in declaration order |
 
-With default policies, integer and enum queries require the exact key type. `std::string_view` and `std::string` keys accept string literals, `const char*`, `std::string_view`, and `std::string`. A `std::string_view` borrows characters and the referenced storage must outlive the map. Dynamic `std::string` allocations generally cannot become persistent `constexpr` objects.
+Integer and enum keys can only be queried with the exact same type, even with a custom policy. With the default string policy of `phastr_map`, a query is converted to `std::string_view` once: a `std::string_view` key accepts anything convertible to `std::string_view`, and a `std::string` key accepts string literals, `const char*`, `std::string_view`, and `std::string`. Both compare by view contents. With a custom `Hash` / `Equal`, those two policies decide which query types are accepted and how they compare; a query may be converted more than once. The default hash covers integers and enums up to 64 bits; wider numeric keys need their own hash.
+
+A `std::string_view` key does not own its characters, so the source buffer must stay valid for the lifetime of the map. A `std::string` key does own its characters, but long dynamically allocated strings generally cannot be kept in a persistent `constexpr` object.
 
 ## Build and test
+
+With CMake:
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -266,8 +227,19 @@ ctest --test-dir build --output-on-failure
 ./build/tessera_demo
 ```
 
-Tests fetch GoogleTest 1.17.0 through CMake. Source style uses the repository's `.clang-format` and can be applied with `clice format --workspace . <file>`.
+With xmake:
+
+```bash
+xmake f -m release -y
+xmake build tessera_demo tessera_tests
+xmake run tessera_demo
+xmake run tessera_tests
+```
+
+On Windows/MSYS2, if xmake cannot find the compiler, point it at the MinGW platform and SDK first: `xmake f -p mingw -a x86_64 --sdk=<MSYS2 ucrt64 prefix> -m release -y`.
+
+Tests use GoogleTest 1.17.0: CMake fetches it at configure time with FetchContent, and xmake uses the matching `gtest` package. The demo and tests are built with GCC 16.2, C++26, and `-freflection`.
 
 ## License
 
-[MITNC-1.0](LICENSE) is a source-available license derived from MIT. Anthropic, PBC and its affiliates are excluded from the license; see [LICENSE](LICENSE) for the complete terms.
+[MITNC-1.0](LICENSE) is a source-available license derived from MIT. Anthropic, PBC and its affiliates are not licensed under it; see [LICENSE](LICENSE) for the full terms.
