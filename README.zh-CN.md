@@ -5,11 +5,9 @@
 
 [English](README.md) | **简体中文**
 
-Tessera 是一个 C++26 的编译期只读哈希表
+Tessera 是一个 零依赖、header-only的 C++26 编译期只读哈希表
 
 ## 快速开始
-
-
 
 ```cpp
 #include <tessera/tessera.hpp>
@@ -39,16 +37,17 @@ int main() {
 }
 ```
 
-### CMake
 
-将 Tessera 作为子目录或 git submodule 放入项目（例如 `third_party/Tessera`）：
-
-```cmake
-add_subdirectory(third_party/Tessera)
-target_link_libraries(my_app PRIVATE tessera::tessera)
+## 直接复制头文件
+```cpp
+// 把 path/to/tessera/include 加入包含路径
+#include <tessera/tessera.hpp>
 ```
 
-使用 FetchContent 时：
+
+### CMake
+
+使用 FetchContent ：
 
 ```cmake
 include(FetchContent)
@@ -60,14 +59,16 @@ FetchContent_MakeAvailable(tessera)
 target_link_libraries(my_app PRIVATE tessera::tessera)
 ```
 
-嵌入构建时 `TESSERA_BUILD_DEMO` 与 `TESSERA_BUILD_TESTS` 默认关闭，因此不会拉取 GoogleTest 或构建示例；
 
 ### xmake
 
-Tessera 的 `xmake.lua` 提供仅头文件目标 `tessera`，会自动传递 include 目录、C++26 和 `-freflection`：
-
 ```lua
-includes("third_party/Tessera")
+target("tessera")
+    set_kind("headeronly")
+    set_languages("c++26")
+    add_headerfiles("include/(tessera/**.hpp)")
+    add_includedirs("include", {public = true})
+    add_cxflags("-freflection", {public = true, force = true})
 
 target("my_app")
     set_kind("binary")
@@ -78,7 +79,7 @@ target("my_app")
 
 ## 示例
 
-程序使用 [`src/datasets.hpp`](src/datasets.hpp) 里的完整数据，对应三个演示场景（元素原子量、RNA 密码子、股票代码）。
+使用 [`src/datasets.hpp`](src/datasets.hpp) 里的数据，对应三个演示场景（元素原子量、RNA 密码子、股票代码）。
 
 ### 元素原子量
 
@@ -124,7 +125,7 @@ int main() {
 constexpr auto codon_table = tessera::make_map(tessera_datasets::codons);
 static_assert(codon_table.size() == tessera_datasets::codon_count);
 
-std::string translate(std::string_view rna) {
+constexpr std::string translate(std::string_view rna) {
   std::string protein;
   for (std::size_t offset = 0; offset + 3 <= rna.size(); offset += 3) {
     const auto it = codon_table.find(rna.substr(offset, 3));
@@ -195,7 +196,7 @@ CMake：
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel 2
+cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ./build/tessera_demo
 ```
